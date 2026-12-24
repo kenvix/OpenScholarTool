@@ -16,7 +16,7 @@ jobs:
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, small: true }
           - { os: windows-2025, target: x86_64-pc-windows-msvc }
           - { os: windows-2025, target: aarch64-pc-windows-msvc, small: true, cross: true }
-          - { os: macos-15, target: aarch64-apple-darwin, small: true }
+          - { os: macos-latest, target: aarch64-apple-darwin, small: true }
           - { os: macos-15, target: x86_64-apple-darwin, cross: true }
           - { os: ubuntu-22.04, target: armv7-unknown-linux-gnueabihf, cc: arm-linux-gnueabihf, small: true, cross: true }
           - { os: ubuntu-22.04, target: mips-unknown-linux-gnu, cc: mips-linux-gnu, small: true, cross: true }
@@ -141,5 +141,6 @@ jobs:
           if ($version.Contains('-')) { $release += '--prerelease' } else { $tags += @('-t', "${repo}:latest") }
           docker buildx imagetools create @tags "${repo}:$version-amd64" "${repo}:$version-arm64"
           gh release create $tag @files --repo $env:GITHUB_REPOSITORY --verify-tag --title "OpenScholarTool $tag" --generate-notes @release
+
 
 
