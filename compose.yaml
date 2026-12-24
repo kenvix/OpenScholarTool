@@ -7,6 +7,8 @@ services:
       - "127.0.0.1:${OST_HTTP_PORT:-7899}:7899"
       - "127.0.0.1:${OST_SOCKS_PORT:-1080}:1080"
     environment:
+      SG_ALLOW_ALL: ${SG_ALLOW_ALL:-false}
+      SG_FALLBACK: ${SG_FALLBACK:-false}
       SG_DOMAINS_FILE: /data/domains.txt
       SG_DOH_ENDPOINT: ${SG_DOH_ENDPOINT:-https://doh.scholar.work/dns-query}
       SG_CHANNEL_CIDR: ${SG_CHANNEL_CIDR:-205.164.0.0/16}
@@ -24,3 +26,4 @@ services:
     security_opt: ["no-new-privileges:true"]
 volumes:
   ost-data: {}
+

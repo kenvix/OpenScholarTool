@@ -186,3 +186,16 @@ fn domains_rejects_invalid_ip_and_empty_custom_lists() {
     );
 }
 
+
+#[test]
+fn allow_all_ignores_missing_and_invalid_lists() {
+    let dir=unique_temp_dir("all");
+    let file=dir.join("unused.txt");
+    for existing in [false,true] {
+        if existing {fs::write(&file,"not a domain").unwrap();}
+        let out=Command::new(binary()).args(["--allow-all","--domains-file"]).arg(&file).arg("domains").output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8(out.stdout).unwrap().trim(),"*");
+        assert_eq!(file.exists(),existing);
+    }
+}

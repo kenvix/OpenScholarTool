@@ -22,6 +22,12 @@ struct Cli {
     /// Load a domain list or export the embedded list to a new file.
     #[arg(long, global = true)]
     domains_file: Option<PathBuf>,
+    /// Try every target through the channel, ignoring domain files.
+    #[arg(long,global=true)]
+    allow_all: bool,
+    /// Use public Internet for unlisted hosts or unavailable channel routes.
+    #[arg(long,global=true)]
+    fallback: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -61,6 +67,8 @@ struct Config {
     domains_file: Option<PathBuf>,
     #[serde(skip)]
     container: bool,
+    allow_all: bool,
+    fallback: bool,
     listen_http: SocketAddr,
     listen_socks: SocketAddr,
     auth: Option<Auth>,
@@ -79,6 +87,8 @@ impl Default for Config {
         Self {
             domains_file: None,
             container: false,
+            allow_all: false,
+            fallback: false,
             listen_http: "127.0.0.1:7899".parse().unwrap(),
             listen_socks: "127.0.0.1:1080".parse().unwrap(),
             auth: None,
@@ -105,6 +115,8 @@ impl Config {
                 }
             };
         }
+        setting!(allow_all, "SG_ALLOW_ALL");
+        setting!(fallback, "SG_FALLBACK");
         setting!(container, "SG_CONTAINER");
         setting!(listen_http, "SG_LISTEN_HTTP");
         setting!(listen_socks, "SG_LISTEN_SOCKS");
@@ -157,7 +169,7 @@ impl Config {
                 && self
                     .sample_hosts
                     .iter()
-                    .all(|s| pool::domains().contains_key(s.as_str())),
+                    .all(|s| if self.allow_all { !s.is_empty() } else { pool::domains().contains_key(s.as_str()) }),
             "invalid sample_hosts"
         );
         let u = Url::parse(&self.doh_endpoint)?;
@@ -257,7 +269,8 @@ async fn main() -> Result<()> {
             use std::os::unix::fs::OpenOptionsExt;
             opt.mode(0o600);
         }
-        let mut defaults = Config::default();
+        let mut defaults = Config {allow_all:cli.allow_all, fallback:cli.fallback,..Default::default()};
+        if !defaults.allow_all {
         if let Some(file) = cli
             .domains_file
             .or_else(|| std::env::var_os("SG_DOMAINS_FILE").map(PathBuf::from))
@@ -268,6 +281,7 @@ async fn main() -> Result<()> {
             );
             pool::load(&file)?;
             defaults.domains_file = Some(std::path::absolute(file)?);
+        }
         }
         opt.open(&path)?
             .write_all(&serde_json::to_vec_pretty(&defaults)?)?;
@@ -280,6 +294,8 @@ async fn main() -> Result<()> {
         serde_json::from_slice(&fs::read(&path).with_context(|| path.display().to_string())?)?
     };
     c.apply_env()?;
+    c.allow_all |= cli.allow_all;
+    c.fallback |= cli.fallback;
     let file = cli
         .domains_file
         .or_else(|| {
@@ -289,7 +305,7 @@ async fn main() -> Result<()> {
         })
         .or_else(|| c.domains_file.take().map(|p| base.join(p)));
     let mut text = None;
-    if let Some(file) = file {
+    if let Some(file) = file.filter(|_| !c.allow_all) {
         text = Some(pool::load(&file).with_context(|| file.display().to_string())?);
         c.sample_hosts.retain(|h| pool::domains().contains_key(h));
         if c.sample_hosts.is_empty() {
@@ -299,6 +315,7 @@ async fn main() -> Result<()> {
     c.validate()?;
     let certs = base.join("certs");
     match cli.cmd {
+        Cmd::Domains if c.allow_all => println!("*"),
         Cmd::Domains => print!("{}", text.as_deref().unwrap_or(pool::BUILTIN)),
         Cmd::Ca {
             dir,
@@ -316,7 +333,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Run { args } => {
             timeout(Duration::from_secs(2), TcpStream::connect(c.listen_http)).await??;
-            let roots = export(&certs)?.join("roots.pem");
+            let roots = export(&certs)?.join(if c.fallback {"ca-bundle.pem"} else {"roots.pem"});
             let mut cmd = std::process::Command::new(&args[0]);
             if Path::new(&args[0])
                 .file_stem()
@@ -347,8 +364,19 @@ async fn main() -> Result<()> {
             std::process::exit(status.code().unwrap_or(1))
         }
         Cmd::Doctor | Cmd::Serve => {
-            let ips = pool::fetch(&c).await?;
-            pool::check(&c, &ips).await?;
+            let checked=async {
+                let ips=pool::fetch(&c).await?;
+                pool::check(&c,&ips).await?;
+                Ok::<_,anyhow::Error>(ips)
+            }.await;
+            let ips=match checked {
+                Ok(v)=>v,
+                Err(e) if c.fallback && matches!(cli.cmd,Cmd::Serve)=>{
+                    eprintln!("Channel unavailable, using public Internet: {e:#}");
+                    Vec::new()
+                }
+                Err(e)=>return Err(e)
+            };
             if matches!(cli.cmd, Cmd::Serve) {
                 proxy::serve(c, ips).await?
             } else {
@@ -359,4 +387,5 @@ async fn main() -> Result<()> {
     }
     Ok(())
 }
+
 

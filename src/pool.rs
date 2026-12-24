@@ -64,7 +64,8 @@ pub fn load(path: &Path) -> Result<String> {
         .map_err(|_| anyhow::anyhow!("domain list already loaded"))?;
     Ok(text)
 }
-pub fn index(host: &str, n: usize) -> usize {
+pub fn index(host: &str, n: usize, all:bool) -> usize {
+    if all {return ring::digest::digest(&ring::digest::SHA256,host.as_bytes()).as_ref()[0] as usize % n;}
     domains()[host] as usize % n
 }
 fn parse(bytes: &[u8], q: &Message, c: &Config) -> Result<Pool> {
@@ -166,7 +167,7 @@ pub async fn fetch(c: &Config) -> Result<Pool> {
     }
     Err(last.context("DoH pool lookup failed"))
 }
-pub async fn check(c: &Config, ips: &Pool) -> Result<()> {
+fn connector() -> Result<TlsConnector> {
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_slice_iter(ROOTS.as_bytes()) {
         roots.add(cert?)?;
@@ -181,9 +182,18 @@ pub async fn check(c: &Config, ips: &Pool) -> Result<()> {
         .with_root_certificates(roots)
         .with_no_client_auth(),
     ));
+    Ok(tls)
+}
+pub async fn probe(host:&str,ip:Ipv4Addr)->Result<()> {
+    let stream=TcpStream::connect((ip,443)).await?;
+    connector()?.connect(ServerName::try_from(host.to_owned())?,stream).await?;
+    Ok(())
+}
+pub async fn check(c: &Config, ips: &Pool) -> Result<()> {
+    let tls=connector()?;
     let mut failed = false;
     for h in &c.sample_hosts {
-        let ip = ips[index(h, ips.len())];
+        let ip = ips[index(h, ips.len(), c.allow_all)];
         let result = timeout(c.dial(), async {
             let s = TcpStream::connect((ip, 443)).await?;
             tls.connect(ServerName::try_from(h.clone())?, s).await?;
@@ -234,3 +244,5 @@ mod tests {
         assert!(parse(&m.to_vec().unwrap(), &q, &c).is_err());
     }
 }
+
+

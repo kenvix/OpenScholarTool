@@ -35,11 +35,16 @@ async fn socks(r: &mut Reader, c: &Config) -> Result<(String, u16)> {
     }
     let mut h = [0; 4];
     r.read_exact(&mut h).await?;
-    if h != [5, 1, 0, 3] {
-        reply(r, true, if h[1] != 1 { 7 } else { 2 }).await?;
-        bail!("expected domain CONNECT")
-    }
-    Ok((String::from_utf8(field(r).await?)?, r.read_u16().await?))
+    let host=match h {
+        [5,1,0,3]=>String::from_utf8(field(r).await?)?,
+        [5,1,0,1] if c.allow_all || c.fallback=>std::net::Ipv4Addr::from(r.read_u32().await?).to_string(),
+        [5,1,0,4] if c.allow_all || c.fallback=>std::net::Ipv6Addr::from(r.read_u128().await?).to_string(),
+        _=>{
+            reply(r,true,if h[1]!=1{7}else{2}).await?;
+            bail!("unsupported SOCKS request")
+        }
+    };
+    Ok((host,r.read_u16().await?))
 }
 async fn http(r: &mut Reader, c: &Config) -> Result<(String, u16)> {
     let mut bytes = Vec::with_capacity(1024);
@@ -124,6 +129,28 @@ async fn relay(client: Reader, mut up: TcpStream) -> Result<(u64, u64)> {
         tokio::io::copy_bidirectional_with_sizes(&mut client, &mut up, 65536, 65536).await?;
     Ok((sent + initial, received))
 }
+fn public_ip(ip:std::net::IpAddr,c:&Config)->bool {
+    use std::net::IpAddr;
+    match ip.to_canonical() {
+        IpAddr::V4(v)=>{
+            let [a,b,d,_]=v.octets();
+            !c.channel_cidr.contains(&v) && !v.is_private() && !v.is_loopback()
+            && !v.is_link_local() && !v.is_documentation() && a!=0 && a<224
+            && !(a==100 && (64..128).contains(&b)) && !(a==198 && (18..=19).contains(&b))
+            && !(a==192 && b==0 && d==0)
+        }
+        IpAddr::V6(v)=>{
+            let [a,b,..]=v.segments();
+            (0x2000..0x4000).contains(&a) && !(a==0x2001 && (b==0xdb8 || b<0x200)) && a!=0x2002
+        }
+    }
+}
+async fn direct(host:&str,c:&Config)->Result<TcpStream>{
+    let addrs:Vec<_>=tokio::net::lookup_host((host,443)).await?
+        .filter(|a|public_ip(a.ip(),c)).collect();
+    ensure!(!addrs.is_empty(),"no public address");
+    Ok(TcpStream::connect(addrs.as_slice()).await?)
+}
 async fn handle(stream: TcpStream, is_socks: bool, c: &Config, pool: &Shared) -> Result<()> {
     stream.set_nodelay(true)?;
     let mut r = BufReader::new(stream);
@@ -143,30 +170,39 @@ async fn handle(stream: TcpStream, is_socks: bool, c: &Config, pool: &Shared) ->
     })
     .await??;
     let host = host.strip_suffix('.').unwrap_or(&host).to_ascii_lowercase();
-    if port != 443 || !pool::domains().contains_key(host.as_str()) {
-        reply(&mut r, is_socks, if is_socks { 2 } else { 403 }).await?;
+    let host=host.strip_prefix('[').and_then(|h|h.strip_suffix(']')).unwrap_or(&host);
+    let listed=c.allow_all || pool::domains().contains_key(host);
+    if port!=443 || host.is_empty() || host.chars().any(char::is_control) || (!listed && !c.fallback) {
+        reply(&mut r,is_socks,if is_socks{2}else{403}).await?;
         return Ok(());
     }
-    let ips = pool.read().await.clone();
-    let start = pool::index(&host, ips.len());
-    let connect = async {
-        for offset in 0..ips.len() {
-            let ip = ips[(start + offset) % ips.len()];
-            if let Ok(Ok(s)) = timeout(
-                c.dial().min(Duration::from_secs(3)),
-                TcpStream::connect((ip, port)),
-            )
-            .await
-            {
-                return Some((s, ip));
+    let ips=pool.read().await.clone();
+    let mut upstream=None;
+    if listed && !ips.is_empty(){
+        let start=pool::index(host,ips.len(),c.allow_all);
+        let connect=async {
+            for offset in 0..ips.len(){
+                let ip=ips[(start+offset)%ips.len()];
+                let attempt=async {
+                    if c.fallback {pool::probe(host,ip).await?;}
+                    Ok::<_,anyhow::Error>(TcpStream::connect((ip,443)).await?)
+                };
+                if let Ok(Ok(s))=timeout(c.dial().min(Duration::from_secs(3)),attempt).await{
+                    return Some(s);
+                }
             }
-        }
-        None
-    };
-    let Ok(Some((up, ip))) = timeout(c.dial(), connect).await else {
-        reply(&mut r, is_socks, if is_socks { 5 } else { 502 }).await?;
+            None
+        };
+        upstream=timeout(c.dial(),connect).await.ok().flatten();
+    }
+    if upstream.is_none() && c.fallback{
+        upstream=timeout(c.dial(),direct(host,c)).await.ok().and_then(Result::ok);
+    }
+    let Some(up)=upstream else{
+        reply(&mut r,is_socks,if is_socks{5}else{502}).await?;
         bail!("upstream connection failed")
     };
+    let ip=up.peer_addr()?.ip();
     up.set_nodelay(true)?;
     timeout(
         Duration::from_secs(5),
@@ -307,5 +343,20 @@ mod tests {
             "16 MiB loopback transfer and verification: {:?}",
             start.elapsed()
         );
+    }
+}
+
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+    #[test]
+    fn public_addresses_only(){
+        let cfg=Config::default();
+        for host in ["127.0.0.1","10.0.0.1","::1","::ffff:127.0.0.1","169.254.169.254","205.164.50.192","fc00::1"]{
+            assert!(!public_ip(host.parse().unwrap(),&cfg));
+        }
+        assert!(public_ip("1.1.1.1".parse().unwrap(),&cfg));
+        assert!(public_ip("2606:4700:4700::1111".parse().unwrap(),&cfg));
     }
 }

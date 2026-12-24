@@ -6,6 +6,28 @@ OpenScholarTool 是用 Rust 编写的本地 SOCKS5 和 HTTP CONNECT 代理，适
 
 这是独立实现的社区项目。程序仅处理显式连接到本地代理的请求。停止服务后，其他应用的网络设置保持不变。
 
+## 转发与公网回退
+
+默认只转发域名清单中的 HTTPS 请求。两个开关可以独立使用，也可以组合使用。端口始终为 443，代理认证规则保持不变。
+
+| 启动参数 | 清单内 | 清单外 | 通道建连失败 |
+|---|---|---|---|
+| 默认 | 学术通道 | 拒绝 | 返回错误 |
+| --allow-all | 学术通道 | 学术通道 | 返回错误 |
+| --fallback | 学术通道 | 公网直连 | 公网直连 |
+| --allow-all --fallback | 先尝试学术通道 | 先尝试学术通道 | 公网直连 |
+
+~~~powershell
+.\openscholartool.exe serve --allow-all --fallback
+.\openscholartool.exe run --fallback -- curl.exe -I https://example.org/
+~~~
+
+启用 --allow-all 后，程序跳过清单的读取、导出和匹配，domains 命令输出星号。清单文件即使不存在也不会创建。此模式会将清单外的请求一并交给学术通道，建议仅用于公开资源。
+
+启用 --fallback 时，程序先通过独立的 TLS 连接检查目标在通道上能否通过证书验证，再建立业务隧道。无法取得地址池时，服务先使用公网并定期尝试恢复通道。直连使用系统 DNS，只连接公网地址，排除本机、内网和配置的通道网段。公网会看到客户端的出口地址。代理确认隧道建立后，后续 HTTP 状态码、TLS 握手失败或传输中断均不会触发请求重放。
+
+JSON 配置项为 allow_all 和 fallback。也可以在 Compose 的 .env 中设置 SG_ALLOW_ALL=true、SG_FALLBACK=true。使用 run 时应采用与 serve 相同的回退设置，以便子进程加载同时包含公共根和 Scholar 根的证书包。
+
 ## 自定义域名清单
 
 下载后解压，在可执行文件所在目录运行以下命令。首次执行时，程序会创建所需目录并导出完整的内置清单，已有文件会原样保留。
@@ -87,9 +109,9 @@ curl.exe -q --proxy http://127.0.0.1:7899 --cacert .\assets\roots.pem --ssl-revo
 
 ## 代理与证书
 
-- HTTP CONNECT 默认监听 `127.0.0.1:7899`，SOCKS5 默认监听 `127.0.0.1:1080`。SOCKS5 客户端需传域名，例如使用 socks5h。IP 地址和清单外域名会被拒绝。`domains` 输出完整清单。
+- HTTP CONNECT 默认监听 `127.0.0.1:7899`，SOCKS5 默认监听 `127.0.0.1:1080`。SOCKS5 客户端需传域名，例如使用 socks5h。默认拒绝 IP 地址和清单外域名。`domains` 输出完整清单。
 - 需要本机认证时，将 JSON 的 `auth` 设为包含 `username` 和 `password` 的对象。配置文件应仅供本人读取。`run` 将认证信息写入子进程的代理环境变量。`ca --proxy` 会输出含认证信息的代理地址，请勿将输出写入共享日志。
-- `run` 在配置文件旁的 certs 目录生成 PEM，子进程使用仅含四张 Scholar 根证书的 roots.pem。`ca --dir PATH --powershell` 输出 PowerShell 环境变量赋值命令，使用另含 118 张公共根的 ca-bundle.pem。省略 `--powershell` 时输出 POSIX shell 语法。环境变量只对读取它们的客户端生效，已经运行的 Docker 守护进程需要单独配置。
+- `run` 在配置文件旁的 certs 目录生成 PEM，默认情况下，子进程使用仅含四张 Scholar 根证书的 roots.pem。`ca --dir PATH --powershell` 输出 PowerShell 环境变量赋值命令，使用另含 118 张公共根的 ca-bundle.pem。省略 `--powershell` 时输出 POSIX shell 语法。环境变量只对读取它们的客户端生效，已经运行的 Docker 守护进程需要单独配置。
 - Windows 下直接运行 curl 时会显式传入证书文件，并使用 `--ssl-revoke-best-effort`。Schannel 无法取得吊销状态时仍可继续连接。Git 子进程使用 OpenSSL，要求 Git 构建支持该后端。Git 代理通过 `--config-env` 指定，子进程禁用凭据助手。推荐只访问公开资源，通道的 TLS 终点可以读取请求内容。
 
 ## 解析和转发
@@ -98,7 +120,7 @@ curl.exe -q --proxy http://127.0.0.1:7899 --cacert .\assets\roots.pem --ssl-revo
 
 启动时通过二进制 DoH 查询地址池。每轮对不同后端分别建立 HTTPS 连接，选取最先返回有效通道地址的结果，最多三轮。默认仅接收 205.164.0.0/16 内的地址。去重并按字符串排序后，使用域名 SHA-256 摘要的首字节对地址数量取余。域名表初始化时预先计算首字节。首选地址无法连接时，在总时限内尝试其他池内地址。
 
-`doctor` 和 `serve` 使用四张 Scholar 根证书检查 sample_hosts 对应地址的 TLS 证书链、域名和有效期。检查失败时服务不会启动。默认每 300 秒刷新一次地址池，地址变化后重新验证，刷新失败时保留上一次可用结果。业务流量由客户端验证 TLS，代理只转发 TCP 字节流。
+`doctor` 和 `serve` 使用四张 Scholar 根证书检查 sample_hosts 对应地址的 TLS 证书链、域名和有效期。默认在检查失败时停止启动，开启公网回退后可以先使用直连。默认每 300 秒刷新一次地址池，地址变化后重新验证，刷新失败时保留上一次可用结果。业务流量由客户端验证 TLS，代理只转发 TCP 字节流。
 
 Tokio 运行时默认最多同时处理 256 条连接。Linux 使用 splice 零拷贝转发，其他系统每个方向使用 64 KiB 缓冲区。握手、上游连接和成功回复分别计时。代理会先转发解析请求时预读的数据，并保留 TCP 半关闭语义。
 
@@ -125,3 +147,4 @@ cargo test --release --locked --test cli live_channel -- --ignored --nocapture
 | Linux | ARMv7 硬浮点、MIPS 和 MIPS64 的大端与小端版本 | O3、Oz |
 
 推送 v 开头的语义化版本标签后，GitHub Actions 构建发行包及 Linux amd64、arm64 镜像。稳定版在 Docker Hub 同时发布版本号和 latest 标签。预发布版仅使用版本号。手动从 main 运行工作流时仅执行构建和测试。
+
