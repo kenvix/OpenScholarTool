@@ -58,7 +58,7 @@ jobs:
           foreach ($profile in $profiles) {
             $opts = @('--profile', $profile, '--locked', '--target', $env:TARGET)
             if ($env:TARGET.StartsWith('mips')) {
-              cargo +nightly build -Zbuild-std=std,panic_abort @opts
+              cargo +nightly build '-Zbuild-std=std,panic_abort' @opts
             } else {
               cargo build @opts
             }
@@ -141,4 +141,5 @@ jobs:
           if ($version.Contains('-')) { $release += '--prerelease' } else { $tags += @('-t', "${repo}:latest") }
           docker buildx imagetools create @tags "${repo}:$version-amd64" "${repo}:$version-arm64"
           gh release create $tag @files --repo $env:GITHUB_REPOSITORY --verify-tag --title "OpenScholarTool $tag" --generate-notes @release
+
 
