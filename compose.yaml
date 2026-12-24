@@ -1,0 +1,26 @@
+services:
+  openscholartool:
+    image: ${OST_IMAGE:-kenvix/openscholartool:latest}
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${OST_HTTP_PORT:-7899}:7899"
+      - "127.0.0.1:${OST_SOCKS_PORT:-1080}:1080"
+    environment:
+      SG_DOMAINS_FILE: /data/domains.txt
+      SG_DOH_ENDPOINT: ${SG_DOH_ENDPOINT:-https://doh.scholar.work/dns-query}
+      SG_CHANNEL_CIDR: ${SG_CHANNEL_CIDR:-205.164.0.0/16}
+      SG_DOH_TIMEOUT_SECONDS: ${SG_DOH_TIMEOUT_SECONDS:-5}
+      SG_DIAL_TIMEOUT_SECONDS: ${SG_DIAL_TIMEOUT_SECONDS:-10}
+      SG_CACHE_TTL_SECONDS: ${SG_CACHE_TTL_SECONDS:-300}
+      SG_MAX_CONNECTIONS: ${SG_MAX_CONNECTIONS:-256}
+      SG_SAMPLE_HOSTS: ${SG_SAMPLE_HOSTS:-github.com,huggingface.co,registry-1.docker.io}
+      SG_USERNAME: ${SG_USERNAME:-}
+      SG_PASSWORD: ${SG_PASSWORD:-}
+    volumes:
+      - "${OST_DATA_DIR:-ost-data}:/data"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+volumes:
+  ost-data: {}

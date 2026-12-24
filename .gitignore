@@ -1,0 +1,8 @@
+/target/
+/config.json
+/certs/
+/.env
+/.env.*
+!/.env.example
+/data/
+/domains.txt

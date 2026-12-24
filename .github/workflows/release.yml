@@ -1,0 +1,144 @@
+name: Build and release
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, small: true }
+          - { os: windows-2025, target: x86_64-pc-windows-msvc }
+          - { os: windows-2025, target: aarch64-pc-windows-msvc, small: true, cross: true }
+          - { os: macos-15, target: aarch64-apple-darwin, small: true }
+          - { os: macos-15, target: x86_64-apple-darwin, cross: true }
+          - { os: ubuntu-22.04, target: armv7-unknown-linux-gnueabihf, cc: arm-linux-gnueabihf, small: true, cross: true }
+          - { os: ubuntu-22.04, target: mips-unknown-linux-gnu, cc: mips-linux-gnu, small: true, cross: true }
+          - { os: ubuntu-22.04, target: mipsel-unknown-linux-gnu, cc: mipsel-linux-gnu, small: true, cross: true }
+          - { os: ubuntu-22.04, target: mips64-unknown-linux-gnuabi64, cc: mips64-linux-gnuabi64, small: true, cross: true }
+          - { os: ubuntu-22.04, target: mips64el-unknown-linux-gnuabi64, cc: mips64el-linux-gnuabi64, small: true, cross: true }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      TARGET: ${{ matrix.target }}
+      CROSS_PREFIX: ${{ matrix.cc }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Setup toolchain
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:CROSS_PREFIX) {
+            sudo apt-get update -qq
+            sudo apt-get install -y "gcc-$env:CROSS_PREFIX"
+          }
+          if ($env:TARGET.StartsWith("mips")) {
+            rustup toolchain install nightly --profile minimal --component rust-src
+          } else {
+            rustup target add $env:TARGET
+          }
+      - name: Build and package
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:CROSS_PREFIX) {
+            $key = $env:TARGET.Replace('-','_')
+            Set-Item "Env:CC_$key" "$env:CROSS_PREFIX-gcc"
+            Set-Item "Env:CARGO_TARGET_$($key.ToUpperInvariant())_LINKER" "$env:CROSS_PREFIX-gcc"
+          }
+          $profiles = @('release')
+          if ('${{ matrix.small }}' -eq 'true') { $profiles += 'small' }
+          New-Item -ItemType Directory -Path dist | Out-Null
+          foreach ($profile in $profiles) {
+            $opts = @('--profile', $profile, '--locked', '--target', $env:TARGET)
+            if ($env:TARGET.StartsWith('mips')) {
+              cargo +nightly build -Zbuild-std=std,panic_abort @opts
+            } else {
+              cargo build @opts
+            }
+            $level = if ($profile -eq 'small') { 'Oz' } else { 'O3' }
+            $base = "OpenScholarTool-$env:TARGET-$level"
+            $exe = if ($IsWindows) { 'openscholartool.exe' } else { 'openscholartool' }
+            New-Item -ItemType Directory -Path $base | Out-Null
+            Copy-Item -Path "target/$env:TARGET/$profile/$exe", 'README.md', 'compose.yaml', '.env.example' -Destination $base
+            if ($IsWindows) {
+              Compress-Archive -LiteralPath $base -DestinationPath "dist/$base.zip"
+            } else {
+              tar -czf "dist/$base.tar.gz" $base
+            }
+          }
+      - if: ${{ !matrix.cross }}
+        run: cargo test --release --locked --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+  container:
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-24.04, arch: amd64 }
+          - { os: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker compose config --quiet
+      - run: docker build -t ost:test .
+      - run: docker run --rm ost:test domains
+      - run: docker save -o image.tar ost:test
+      - uses: actions/upload-artifact@v7
+        with:
+          name: image-${{ matrix.arch }}
+          path: image.tar
+          retention-days: 1
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, container]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: '*-*-*'
+          merge-multiple: true
+          path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: 'image-*'
+          path: images
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+      - uses: docker/setup-buildx-action@v4
+      - name: Publish multi-platform image and release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notmatch '^v\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?$') { throw 'Invalid version' }
+          $files = @(Get-ChildItem dist -File | ForEach-Object FullName)
+          if ($files.Count -ne 19) { throw 'Expected 19 archives' }
+          $repo = 'kenvix/openscholartool'
+          $version = $tag.Substring(1)
+          foreach ($arch in 'amd64','arm64') {
+            docker load -i "images/image-$arch/image.tar"
+            docker tag ost:test "${repo}:$version-$arch"
+            docker push "${repo}:$version-$arch"
+          }
+          $tags = @('-t', "${repo}:$version")
+          $release = @()
+          if ($version.Contains('-')) { $release += '--prerelease' } else { $tags += @('-t', "${repo}:latest") }
+          docker buildx imagetools create @tags "${repo}:$version-amd64" "${repo}:$version-arm64"
+          gh release create $tag @files --repo $env:GITHUB_REPOSITORY --verify-tag --title "OpenScholarTool $tag" --generate-notes @release
+

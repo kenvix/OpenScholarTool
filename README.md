@@ -1,0 +1,127 @@
+# OpenScholarTool
+
+OpenScholarTool 是用 Rust 编写的本地 SOCKS5 和 HTTP CONNECT 代理，适合在已接入学术通道的网络中使用 Git、curl 和 Hugging Face CLI。默认使用 ScholarTool v2.0.0 的域名清单和地址分配规则，只转发清单内域名的 443 端口。无需管理员权限，不修改 hosts、系统证书库、全局 Git 配置或系统代理。
+
+[下载 Windows、Linux 或 macOS 版本](https://github.com/kenvix/OpenScholarTool/releases/latest) · [Docker Hub](https://hub.docker.com/r/kenvix/openscholartool) · [官方工具说明](https://scholartool.scholar.edu.cn/guide/download.html)
+
+这是独立实现的社区项目。程序仅处理显式连接到本地代理的请求。停止服务后，其他应用的网络设置保持不变。
+
+## 自定义域名清单
+
+下载后解压，在可执行文件所在目录运行以下命令。首次执行时，程序会创建所需目录并导出完整的内置清单，已有文件会原样保留。
+
+~~~powershell
+.\openscholartool.exe --domains-file .\domains.txt domains
+.\openscholartool.exe --domains-file .\domains.txt serve
+~~~
+
+清单采用 UTF-8 编码，每行填写一个完整域名。可以使用空行和 # 注释。程序忽略大小写、重复项和末尾的点，拒绝空清单、IP 地址和通配符。自定义清单替代内置清单，修改后重启服务。添加域名只改变本机的转发范围，通道服务端仍须支持该域名。
+
+~~~text
+# GitHub
+github.com
+raw.githubusercontent.com
+~~~
+
+参数优先级从高到低依次为命令行 --domains-file、环境变量 SG_DOMAINS_FILE、JSON 配置项 domains_file 和内置清单。JSON 中的相对路径以配置文件所在目录为准。诊断仅检查清单内的 sample_hosts。若没有交集，则检查按字母顺序排列的第一个域名。
+
+## Docker Compose
+
+在包含 compose.yaml 的目录运行以下命令。使用发布镜像时只需下载 [compose.yaml](https://github.com/kenvix/OpenScholarTool/blob/main/compose.yaml)。从源码构建时，在仓库根目录执行 docker compose up -d --build。
+
+~~~powershell
+docker compose pull
+docker compose up -d --no-build
+docker compose logs openscholartool
+docker compose cp openscholartool:/data/domains.txt ./domains.txt
+~~~
+
+编辑本地清单后，执行以下命令更新容器中的文件。
+
+~~~powershell
+docker compose cp ./domains.txt openscholartool:/data/domains.txt
+docker compose restart openscholartool
+~~~
+
+默认使用具名卷 ost-data 保存清单。也可以把 OST_DATA_DIR 设为宿主机目录，需确保容器用户 65532 对该目录有读写权限。容器内监听所有 IPv4 接口，Compose 只向宿主机回环地址发布端口。同一 Docker 网络内的其他容器也能访问代理，共享网络时建议配置认证。
+
+把 .env.example 复制为 .env，按需设置参数。编辑 .env 后再次运行 docker compose up -d 使配置生效。
+
+| 环境变量 | 默认值 | 用途 |
+|---|---|---|
+| OST_IMAGE | kenvix/openscholartool:latest | 镜像名称和标签 |
+| OST_HTTP_PORT、OST_SOCKS_PORT | 7899、1080 | 宿主机端口 |
+| SG_USERNAME、SG_PASSWORD | 空 | 两种代理共用的认证信息，须同时填写 |
+| SG_DOH_ENDPOINT | https://doh.scholar.work/dns-query | 地址池查询服务 |
+| SG_CHANNEL_CIDR | 205.164.0.0/16 | 通道 IPv4 地址段 |
+| SG_DOH_TIMEOUT_SECONDS、SG_DIAL_TIMEOUT_SECONDS | 5、10 | 每轮解析和上游连接超时秒数 |
+| SG_CACHE_TTL_SECONDS | 300 | 地址池刷新间隔秒数 |
+| SG_MAX_CONNECTIONS | 256 | 最大并发连接数 |
+| SG_SAMPLE_HOSTS | github.com,huggingface.co,registry-1.docker.io | 以逗号分隔的诊断域名 |
+
+宿主机上的客户端可以使用本项目的 [roots.pem](https://github.com/kenvix/OpenScholarTool/blob/main/assets/roots.pem) 作为专用 CA 文件。例如在仓库根目录运行以下命令。
+
+~~~powershell
+curl.exe -q --proxy http://127.0.0.1:7899 --cacert .\assets\roots.pem --ssl-revoke-best-effort -I https://github.com/
+~~~
+
+## Windows 源码构建
+
+在项目目录打开 PowerShell 7，执行 cargo build --release --locked。首次使用时可创建配置，已有文件不会被覆盖。
+
+```powershell
+.\target\release\openscholartool.exe --config .\config.json init
+.\target\release\openscholartool.exe --config .\config.json doctor
+.\target\release\openscholartool.exe --config .\config.json serve
+```
+
+保持服务运行，在同一目录打开另一个终端。
+
+```powershell
+.\target\release\openscholartool.exe --config .\config.json run -- curl.exe -I https://github.com/
+.\target\release\openscholartool.exe --config .\config.json run -- git ls-remote https://github.com/kenvix/OpenScholarTool.git HEAD
+.\target\release\openscholartool.exe --config .\config.json run -- curl.exe --proxy socks5h://127.0.0.1:1080 -I https://huggingface.co/
+```
+
+按 Ctrl+C 停止服务。省略 `--config` 时使用系统用户配置目录下的 `OpenScholarTool/config.json`，没有文件时采用默认值。显式指定的文件必须存在，创建配置时除外。
+
+## 代理与证书
+
+- HTTP CONNECT 默认监听 `127.0.0.1:7899`，SOCKS5 默认监听 `127.0.0.1:1080`。SOCKS5 客户端需传域名，例如使用 socks5h。IP 地址和清单外域名会被拒绝。`domains` 输出完整清单。
+- 需要本机认证时，将 JSON 的 `auth` 设为包含 `username` 和 `password` 的对象。配置文件应仅供本人读取。`run` 将认证信息写入子进程的代理环境变量。`ca --proxy` 会输出含认证信息的代理地址，请勿将输出写入共享日志。
+- `run` 在配置文件旁的 certs 目录生成 PEM，子进程使用仅含四张 Scholar 根证书的 roots.pem。`ca --dir PATH --powershell` 输出 PowerShell 环境变量赋值命令，使用另含 118 张公共根的 ca-bundle.pem。省略 `--powershell` 时输出 POSIX shell 语法。环境变量只对读取它们的客户端生效，已经运行的 Docker 守护进程需要单独配置。
+- Windows 下直接运行 curl 时会显式传入证书文件，并使用 `--ssl-revoke-best-effort`。Schannel 无法取得吊销状态时仍可继续连接。Git 子进程使用 OpenSSL，要求 Git 构建支持该后端。Git 代理通过 `--config-env` 指定，子进程禁用凭据助手。推荐只访问公开资源，通道的 TLS 终点可以读取请求内容。
+
+## 解析和转发
+
+[官方发布页](https://scholartool.scholar.edu.cn/guide/download.html)的 v2.0.0 Windows 和 Linux amd64 文件内含相同的 838 个域名。assets 目录保存该版本的域名表、Scholar 根证书与 Mozilla 公共根证书快照。资源随程序编译，更新资源后需重新构建。
+
+启动时通过二进制 DoH 查询地址池。每轮对不同后端分别建立 HTTPS 连接，选取最先返回有效通道地址的结果，最多三轮。默认仅接收 205.164.0.0/16 内的地址。去重并按字符串排序后，使用域名 SHA-256 摘要的首字节对地址数量取余。域名表初始化时预先计算首字节。首选地址无法连接时，在总时限内尝试其他池内地址。
+
+`doctor` 和 `serve` 使用四张 Scholar 根证书检查 sample_hosts 对应地址的 TLS 证书链、域名和有效期。检查失败时服务不会启动。默认每 300 秒刷新一次地址池，地址变化后重新验证，刷新失败时保留上一次可用结果。业务流量由客户端验证 TLS，代理只转发 TCP 字节流。
+
+Tokio 运行时默认最多同时处理 256 条连接。Linux 使用 splice 零拷贝转发，其他系统每个方向使用 64 KiB 缓冲区。握手、上游连接和成功回复分别计时。代理会先转发解析请求时预读的数据，并保留 TCP 半关闭语义。
+
+## 构建与测试
+
+```powershell
+cargo build --release --locked
+cargo test --release --locked
+cargo clippy --release --locked --all-targets -- -D warnings
+cargo test --release --locked --test cli live_channel -- --ignored --nocapture
+```
+
+最后一项需要能访问学术通道，并安装 curl 和 Git。测试使用临时回环端口和测试账号，检查两种代理、清单外域名的拒绝状态、Hugging Face、Docker Registry 的认证响应及 Git 远程查询。
+
+
+## 发行版本
+
+[GitHub Releases](https://github.com/kenvix/OpenScholarTool/releases) 提供以下预编译程序。O3 优先考虑运行性能，Oz 优先减小程序体积。Linux 版本使用 glibc，嵌入式设备需同时核对指令集、字节序及系统 ABI。
+
+| 系统 | 架构 | 优化选项 |
+|---|---|---|
+| Windows、macOS、Linux | x86_64 | O3 |
+| Windows、macOS、Linux | ARM64 | O3、Oz |
+| Linux | ARMv7 硬浮点、MIPS 和 MIPS64 的大端与小端版本 | O3、Oz |
+
+推送 v 开头的语义化版本标签后，GitHub Actions 构建发行包及 Linux amd64、arm64 镜像。稳定版在 Docker Hub 同时发布版本号和 latest 标签。预发布版仅使用版本号。手动从 main 运行工作流时仅执行构建和测试。
