@@ -46,6 +46,26 @@ async fn request(ip: Ipv4Addr, url: Url, method: Method, headers: HeaderMap) -> 
         .await?)
 }
 
+pub async fn probe(ip: Ipv4Addr, service: health::Service) -> Result<()> {
+    let auth = service == health::Service::Auth;
+    let url = if auth {
+        "https://auth.docker.io/"
+    } else {
+        "https://registry-1.docker.io/v2/"
+    };
+    let response = request(ip, Url::parse(url)?, Method::GET, HeaderMap::new()).await?;
+    let code = response.status().as_u16();
+    ensure!(
+        if auth {
+            matches!(code, 200 | 301 | 302 | 401 | 404)
+        } else {
+            matches!(code, 200 | 401)
+        },
+        "unexpected registry status"
+    );
+    Ok(())
+}
+
 fn initial_width(host: &str, path: &str, nodes: usize) -> usize {
     let metadata = host == "auth.docker.io"
         || (host == "registry-1.docker.io"
@@ -95,14 +115,22 @@ async fn fetch(raw: &[u8], ips: &[Ipv4Addr]) -> Result<Response> {
         }
     }
     let start = NEXT.fetch_add(1, Ordering::Relaxed) % ips.len();
+    let service = health::service(host);
+    let ips = health::routes(service, ips, start);
     let mut pending = tokio::task::JoinSet::<(
         Ipv4Addr,
         std::result::Result<Result<Response>, tokio::time::error::Elapsed>,
     )>::new();
     let launch = |offset: usize| {
-        let ip = ips[(start + offset) % ips.len()];
+        let ip = ips[offset % ips.len()];
         let future = request(ip, url.clone(), method.clone(), headers.clone());
-        async move { (ip, timeout(Duration::from_secs(7), future).await) }
+        async move {
+            let begin = std::time::Instant::now();
+            let result = timeout(Duration::from_secs(7), future).await;
+            let ok = matches!(&result, Ok(Ok(r)) if !retry(r.status()));
+            health::record(service, ip, ok, begin.elapsed());
+            (ip, result)
+        }
     };
     let mut sent = initial_width(host, path, ips.len());
     for offset in 0..sent {

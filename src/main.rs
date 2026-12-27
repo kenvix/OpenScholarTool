@@ -1,3 +1,4 @@
+mod health;
 mod registry;
 mod pool;
 mod proxy;

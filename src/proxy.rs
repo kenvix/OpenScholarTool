@@ -181,8 +181,7 @@ async fn handle(stream: TcpStream, is_socks: bool, c: &Config, pool: &Shared) ->
     if listed && !ips.is_empty(){
         let start=pool::index(host,ips.len(),c.allow_all);
         let connect=async {
-            for offset in 0..ips.len(){
-                let ip=ips[(start+offset)%ips.len()];
+            for ip in health::routes(health::Service::Tunnel,&ips,start){
                 let attempt=async {
                     if c.fallback {pool::probe(host,ip).await?;}
                     Ok::<_,anyhow::Error>(TcpStream::connect((ip,443)).await?)
@@ -219,6 +218,7 @@ pub async fn serve(c: Config, ips: pool::Pool) -> Result<()> {
     let limit = Arc::new(Semaphore::new(c.max_connections));
     let pool = Arc::new(RwLock::new(Arc::new(ips)));
     let c = Arc::new(c);
+    tokio::spawn(health::monitor(pool.clone(), c.sample_hosts[0].clone(), std::env::var_os("SG_REGISTRY_LISTEN").is_some()));
     if let Ok(addr) = std::env::var("SG_REGISTRY_LISTEN") {
         let addr: SocketAddr = addr.parse()?;
         ensure!(c.auth.is_none() && (addr.ip().is_loopback() || (c.container && addr.ip().is_unspecified())), "registry requires a private listener");

@@ -190,25 +190,21 @@ pub async fn probe(host:&str,ip:Ipv4Addr)->Result<()> {
     Ok(())
 }
 pub async fn check(c: &Config, ips: &Pool) -> Result<()> {
-    let tls=connector()?;
-    let mut failed = false;
-    for h in &c.sample_hosts {
-        let ip = ips[index(h, ips.len(), c.allow_all)];
-        let result = timeout(c.dial(), async {
-            let s = TcpStream::connect((ip, 443)).await?;
-            tls.connect(ServerName::try_from(h.clone())?, s).await?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await;
-        match result {
-            Ok(Ok(())) => eprintln!("{h} {ip} TLS OK"),
-            x => {
-                failed = true;
-                eprintln!("{h} {ip} TLS failed: {x:?}")
-            }
+    ensure!(!ips.is_empty(),"empty channel pool");
+    for host in &c.sample_hosts {
+        let mut tasks=tokio::task::JoinSet::new();
+        for &ip in ips.iter().take(12) {
+            let name=host.clone();
+            tasks.spawn(async move { (ip,probe(&name,ip).await) });
         }
+        let ip=timeout(c.dial(),async {
+            while let Some(result)=tasks.join_next().await {
+                if let Ok((ip,Ok(())))=result {return Ok(ip);}
+            }
+            bail!("no healthy TLS route for {host}")
+        }).await??;
+        eprintln!("{host} {ip} TLS OK");
     }
-    ensure!(!failed, "channel validation failed");
     Ok(())
 }
 #[cfg(test)]
