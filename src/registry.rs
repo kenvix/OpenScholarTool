@@ -128,15 +128,19 @@ fn if_range_matches(request: &HeaderMap, response: &HeaderMap) -> bool {
     response.get("last-modified") == Some(value)
 }
 
-async fn fetch(raw: &[u8], ips: &[Ipv4Addr]) -> Result<(Response, Ipv4Addr, HeaderMap, bool)> {
-    let first = fetch_once(raw, ips, false).await?;
+async fn fetch(
+    raw: &[u8],
+    ips: &[Ipv4Addr],
+    strip: bool,
+) -> Result<(Response, Ipv4Addr, HeaderMap, bool)> {
+    let first = fetch_once(raw, ips, false, strip).await?;
     if !matches!(first.0.status().as_u16(), 206 | 416)
         || if_range_matches(&first.2, first.0.headers())
     {
         return Ok(first);
     }
     drop(first);
-    let full = fetch_once(raw, ips, true).await?;
+    let full = fetch_once(raw, ips, true, strip).await?;
     ensure!(full.0.status() != 206, "unexpected partial representation");
     Ok(full)
 }
@@ -145,6 +149,7 @@ async fn fetch_once(
     raw: &[u8],
     ips: &[Ipv4Addr],
     full: bool,
+    strip: bool,
 ) -> Result<(Response, Ipv4Addr, HeaderMap, bool)> {
     let mut fields = [httparse::EMPTY_HEADER; 64];
     let mut req = httparse::Request::new(&mut fields);
@@ -165,7 +170,10 @@ async fn fetch_once(
         allowed(host, path) && !ips.is_empty(),
         "invalid registry route"
     );
-    let url = Url::parse(&format!("https://{host}{path}"))?;
+    let mut url = Url::parse(&format!("https://{host}{path}"))?;
+    if strip {
+        anonymous::clean(&mut url);
+    }
     ensure!(
         url.host_str() == Some(host) && allowed(host, url.path()),
         "invalid normalized path"
@@ -173,18 +181,15 @@ async fn fetch_once(
     let mut headers = HeaderMap::new();
     for h in req.headers.iter() {
         let key = h.name.to_ascii_lowercase();
-        if matches!(
-            key.as_str(),
-            "accept" | "range" | "if-range" | "if-none-match" | "if-modified-since" | "user-agent"
-        ) || (key == "authorization"
-            && host == "registry-1.docker.io"
-            && h.value.starts_with(b"Bearer "))
-        {
+        if anonymous::forward(&key, host, h.value, strip) {
             headers.append(
                 reqwest::header::HeaderName::from_bytes(key.as_bytes())?,
                 h.value.try_into()?,
             );
         }
+    }
+    if strip && host == "registry-1.docker.io" {
+        anonymous::authorize(&url, ips, &mut headers).await?;
     }
     if full {
         headers.remove("range");
@@ -274,7 +279,11 @@ async fn fetch_once(
     }
 }
 
-pub async fn handle(mut socket: TcpStream, ips: std::sync::Arc<pool::Pool>) -> Result<()> {
+pub async fn handle(
+    mut socket: TcpStream,
+    ips: std::sync::Arc<pool::Pool>,
+    strip: bool,
+) -> Result<()> {
     let mut raw = Vec::with_capacity(4096);
     timeout(Duration::from_secs(5), async {
         while !raw.ends_with(b"\r\n\r\n") {
@@ -286,7 +295,36 @@ pub async fn handle(mut socket: TcpStream, ips: std::sync::Arc<pool::Pool>) -> R
         Ok::<_, anyhow::Error>(())
     })
     .await??;
-    let (response, ip, headers, get) = match fetch(&raw, &ips).await {
+    if strip {
+        let mut fields = [httparse::EMPTY_HEADER; 64];
+        let mut req = httparse::Request::new(&mut fields);
+        ensure!(req.parse(&raw)?.is_complete(), "incomplete request");
+        let host = req
+            .headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case("host"))
+            .context("Host required")?
+            .value;
+        if host == b"auth.docker.io" {
+            socket
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await?;
+            return Ok(());
+        }
+        if host == b"registry-1.docker.io"
+            && matches!(req.method, Some("GET" | "HEAD"))
+            && req.path.and_then(|p| p.split('?').next()) == Some("/v2/")
+        {
+            socket.write_all(b"HTTP/1.1 200 OK\r\nDocker-Distribution-Api-Version: registry/2.0\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 2\r\n\r\n").await?;
+            if req.method == Some("GET") {
+                socket.write_all(b"{}").await?;
+            }
+            return Ok(());
+        }
+    }
+    let (response, ip, headers, get) = match fetch(&raw, &ips, strip).await {
         Ok(r) => r,
         Err(_) => {
             socket
@@ -297,8 +335,17 @@ pub async fn handle(mut socket: TcpStream, ips: std::sync::Arc<pool::Pool>) -> R
             return Ok(());
         }
     };
+    if strip && response.status() == 401 {
+        socket
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+            .await?;
+        return Ok(());
+    }
     let mut out = format!("HTTP/1.1 {}\r\nConnection: close\r\n", response.status()).into_bytes();
     for (key, value) in response.headers() {
+        if strip && key.as_str() == "www-authenticate" {
+            continue;
+        }
         if matches!(
             key.as_str(),
             "content-type"

@@ -214,6 +214,7 @@ pub async fn serve(c: Config, ips: pool::Pool) -> Result<()> {
     if let Ok(addr) = std::env::var("SG_REGISTRY_LISTEN") {
         let addr: SocketAddr = addr.parse()?;
         ensure!(c.auth.is_none() && (addr.ip().is_loopback() || (c.container && addr.ip().is_unspecified())), "registry requires a private listener");
+        let strip=anonymous::enabled()?;
         let registry = TcpListener::bind(addr).await?;
         let (routes, slots) = (pool.clone(), limit.clone());
         tokio::spawn(async move {
@@ -226,7 +227,7 @@ pub async fn serve(c: Config, ips: pool::Pool) -> Result<()> {
                 let ips = routes.read().await.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let _ = registry::handle(socket, ips).await;
+                    let _ = registry::handle(socket, ips,strip).await;
                 });
             }
         });

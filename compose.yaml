@@ -7,6 +7,7 @@ services:
       - "127.0.0.1:${OST_HTTP_PORT:-7899}:7899"
       - "127.0.0.1:${OST_SOCKS_PORT:-1080}:1080"
     environment:
+      SG_STRIP_CLIENT_CREDENTIALS: ${SG_STRIP_CLIENT_CREDENTIALS:-false}
       SG_ALLOW_ALL: ${SG_ALLOW_ALL:-false}
       SG_FALLBACK: ${SG_FALLBACK:-false}
       SG_DOMAINS_FILE: /data/domains.txt
