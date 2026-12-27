@@ -28,6 +28,7 @@ pub fn forward(name: &str, host: &str, value: &[u8], strip: bool) -> bool {
 pub fn clean(url: &mut Url) {
     let host = url.host_str().unwrap_or_default();
     let docker = host == "registry-1.docker.io";
+    let xet = host.ends_with(".hf.co") && url.path().starts_with("/xet-bridge-");
     let signed = matches!(
         host,
         "release-assets.githubusercontent.com"
@@ -49,61 +50,63 @@ pub fn clean(url: &mut Url) {
             if docker {
                 return matches!(key.as_str(), "n" | "last" | "artifacttype");
             }
-            matches!(
-                key.as_str(),
-                "download"
-                    | "raw"
-                    | "ref"
-                    | "revision"
-                    | "page"
-                    | "per_page"
-                    | "recursive"
-                    | "expand"
-                    | "format"
-                    | "filename"
-                    | "response-content-disposition"
-                    | "response-content-type"
-            ) || signed
-                && matches!(
+            (xet && matches!(key.as_str(), "xip" | "hash-algorithm"))
+                || matches!(
                     key.as_str(),
-                    "expires"
-                        | "signature"
-                        | "key-pair-id"
-                        | "policy"
-                        | "user_id"
-                        | "x-id"
-                        | "x-xet-cas-uid"
-                        | "x-xet-signed-range"
-                        | "x-amz-algorithm"
-                        | "x-amz-credential"
-                        | "x-amz-date"
-                        | "x-amz-expires"
-                        | "x-amz-signedheaders"
-                        | "x-amz-signature"
-                        | "x-amz-security-token"
-                        | "x-amz-content-sha256"
-                        | "x-amz-checksum-mode"
-                        | "sp"
-                        | "sv"
-                        | "sr"
-                        | "se"
-                        | "st"
-                        | "spr"
-                        | "sig"
-                        | "skt"
-                        | "ske"
-                        | "sks"
-                        | "skv"
-                        | "sktid"
-                        | "skoid"
-                        | "rscd"
-                        | "rsct"
-                        | "jwt"
-                        | "response-cache-control"
-                        | "response-content-encoding"
-                        | "response-content-language"
-                        | "response-expires"
+                    "download"
+                        | "raw"
+                        | "ref"
+                        | "revision"
+                        | "page"
+                        | "per_page"
+                        | "recursive"
+                        | "expand"
+                        | "format"
+                        | "filename"
+                        | "response-content-disposition"
+                        | "response-content-type"
                 )
+                || signed
+                    && matches!(
+                        key.as_str(),
+                        "expires"
+                            | "signature"
+                            | "key-pair-id"
+                            | "policy"
+                            | "user_id"
+                            | "x-id"
+                            | "x-xet-cas-uid"
+                            | "x-xet-signed-range"
+                            | "x-amz-algorithm"
+                            | "x-amz-credential"
+                            | "x-amz-date"
+                            | "x-amz-expires"
+                            | "x-amz-signedheaders"
+                            | "x-amz-signature"
+                            | "x-amz-security-token"
+                            | "x-amz-content-sha256"
+                            | "x-amz-checksum-mode"
+                            | "sp"
+                            | "sv"
+                            | "sr"
+                            | "se"
+                            | "st"
+                            | "spr"
+                            | "sig"
+                            | "skt"
+                            | "ske"
+                            | "sks"
+                            | "skv"
+                            | "sktid"
+                            | "skoid"
+                            | "rscd"
+                            | "rsct"
+                            | "jwt"
+                            | "response-cache-control"
+                            | "response-content-encoding"
+                            | "response-content-language"
+                            | "response-expires"
+                    )
         })
         .collect::<Vec<_>>()
         .join("&");
@@ -247,4 +250,10 @@ fn strip_credentials() {
     .unwrap();
     clean(&mut url);
     assert_eq!(url.query(), Some("sig=a%2Bb&se=123"));
+    let mut xet=Url::parse("https://us.aws.cdn.hf.co/xet-bridge-us/a/b?xip=1&Policy=ab%2Bc&token=example&Hash-Algorithm=sha256&Signature=ab%2Fcd").unwrap();
+    clean(&mut xet);
+    assert_eq!(
+        xet.query(),
+        Some("xip=1&Policy=ab%2Bc&Hash-Algorithm=sha256&Signature=ab%2Fcd")
+    );
 }

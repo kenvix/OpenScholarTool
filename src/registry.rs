@@ -128,7 +128,85 @@ fn if_range_matches(request: &HeaderMap, response: &HeaderMap) -> bool {
     response.get("last-modified") == Some(value)
 }
 
+fn resolve_download(url: &mut Url) {
+    if !matches!(url.host_str(), Some("huggingface.co" | "hf.co"))
+        || !url
+            .query_pairs()
+            .any(|(key, value)| key == "download" && (value == "true" || value == "1"))
+    {
+        return;
+    }
+    let mut parts: Vec<_> = url.path().split('/').collect();
+    let i = if matches!(parts.get(1), Some(&"datasets" | &"spaces" | &"models")) {
+        4
+    } else {
+        3
+    };
+    if parts.get(i) == Some(&"blob") && parts.len() > i + 2 {
+        parts[i] = "resolve";
+        let path = parts.join("/");
+        url.set_path(&path);
+    }
+}
+
 async fn fetch(
+    raw: &[u8],
+    ips: &[Ipv4Addr],
+    strip: bool,
+) -> Result<(Response, Ipv4Addr, HeaderMap, bool)> {
+    let first = fetch_validated(raw, ips, strip).await?;
+    let origin = first.0.url();
+    if !matches!(origin.host_str(), Some("huggingface.co" | "hf.co"))
+        || !origin.path().contains("/resolve/")
+        || !matches!(first.0.status().as_u16(), 302 | 307)
+    {
+        return Ok(first);
+    }
+    let Some(dest) = first
+        .0
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| Url::parse(s).ok())
+    else {
+        return Ok(first);
+    };
+    let host = dest.host_str().unwrap_or("");
+    if dest.scheme() != "https"
+        || !host.ends_with(".hf.co")
+        || !dest.path().starts_with("/xet-bridge-")
+        || dest.port().is_some()
+        || !dest.username().is_empty()
+        || dest.password().is_some()
+    {
+        return Ok(first);
+    }
+    let method = if first.3 { "GET" } else { "HEAD" };
+    let mut next = format!(
+        "{method} {} HTTP/1.1\r\nHost: {host}\r\n",
+        &dest[url::Position::BeforePath..url::Position::AfterQuery]
+    )
+    .into_bytes();
+    for key in [
+        "accept",
+        "range",
+        "if-range",
+        "if-modified-since",
+        "if-none-match",
+    ] {
+        if let Some(v) = first.2.get(key) {
+            next.extend_from_slice(key.as_bytes());
+            next.extend_from_slice(b": ");
+            next.extend_from_slice(v.as_bytes());
+            next.extend_from_slice(b"\r\n");
+        }
+    }
+    next.extend_from_slice(b"\r\n");
+    drop(first);
+    fetch_validated(&next, ips, strip).await
+}
+
+async fn fetch_validated(
     raw: &[u8],
     ips: &[Ipv4Addr],
     strip: bool,
@@ -171,6 +249,7 @@ async fn fetch_once(
         "invalid registry route"
     );
     let mut url = Url::parse(&format!("https://{host}{path}"))?;
+    resolve_download(&mut url);
     if strip {
         anonymous::clean(&mut url);
     }
@@ -373,6 +452,29 @@ pub async fn handle(
     out.extend_from_slice(b"\r\n");
     socket.write_all(&out).await?;
     segments::send(&mut socket, response, &ips, ip, headers, get).await
+}
+
+#[test]
+fn hugging_face_file_pages() {
+    for (path, expected) in [
+        (
+            "/org/model/blob/main/file?download=true",
+            "/org/model/resolve/main/file?download=true",
+        ),
+        (
+            "/datasets/org/data/blob/v1/a%20b?download=1",
+            "/datasets/org/data/resolve/v1/a%20b?download=1",
+        ),
+        ("/org/model/blob/main/file", "/org/model/blob/main/file"),
+        (
+            "/org/model/resolve/main/blob/file?download=true",
+            "/org/model/resolve/main/blob/file?download=true",
+        ),
+    ] {
+        let mut u = Url::parse(&format!("https://huggingface.co{path}")).unwrap();
+        resolve_download(&mut u);
+        assert_eq!(u.as_str(), format!("https://huggingface.co{expected}"));
+    }
 }
 
 #[test]
