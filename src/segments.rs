@@ -17,7 +17,7 @@ fn width(len: u64, limit: usize) -> usize {
     (len.div_ceil(4 * MIB) as usize).max(2).min(limit)
 }
 
-fn setting(name: &str, default: usize) -> usize {
+pub(super) fn setting(name: &str, default: usize) -> usize {
     std::env::var(name)
         .ok()
         .and_then(|s| s.parse().ok())
@@ -234,6 +234,7 @@ async fn receive<W: tokio::io::AsyncWrite + Unpin>(
 }
 
 struct Source {
+    group: Arc<scheduler::Group>,
     url: Url,
     headers: HeaderMap,
     etag: HeaderValue,
@@ -241,6 +242,8 @@ struct Source {
 }
 impl Source {
     async fn resume(&self, socket: &mut TcpStream, mut want: Span) -> Result<()> {
+        self.group.feedback(true);
+        let _slot = self.group.acquire().await;
         eprintln!("segments resume start={} end={}", want.start, want.end);
         for &ip in self.nodes.iter().cycle().take(self.nodes.len().max(2) * 2) {
             let mut h = self.headers.clone();
@@ -301,6 +304,7 @@ impl Source {
         Ok(Part::Memory(data, budget))
     }
     async fn hedge(&self, index: usize, part: Span) -> Result<Part> {
+        let _slot = self.group.spare().context("file at capacity")?;
         let _hedge = HEDGES.try_acquire()?;
         let _slot = WORKERS.try_acquire()?;
         let _budget = BUFFER.try_acquire_many(part.len().div_ceil(1024) as u32)?;
@@ -309,6 +313,7 @@ impl Source {
         self.read(ip, part, true).await
     }
     async fn download(&self, index: usize, part: Span) -> Result<(Part, bool)> {
+        let _slot = self.group.acquire().await;
         for i in 0..self.nodes.len().max(2) {
             let ip = self.nodes[(index + i) % self.nodes.len()];
             let _permit =
@@ -337,7 +342,9 @@ pub async fn send(
     get: bool,
 ) -> Result<()> {
     let host = r.url().host_str().unwrap_or_default().to_owned();
+    let client = r.extensions_mut().remove::<Arc<scheduler::Client>>();
     let plan = (|| {
+        let group = client.as_ref()?.0.clone();
         if !get
             || host == "auth.docker.io"
             || (host == "registry-1.docker.io" && !r.url().path().contains("/blobs/"))
@@ -359,16 +366,18 @@ pub async fn send(
         nodes.retain(|ip| *ip != first);
         nodes.insert(0, first);
         nodes.truncate(setting("SG_SEGMENT_NODES", 10));
-        let limit = setting("SG_SEGMENT_PARALLELISM", 10);
+        let limit = group.share();
         let width = if r.status() == 206 && range.len() <= range.total / 4 {
             width(range.len(), limit.min(2))
         } else {
             width(range.len(), limit)
         };
-        if width < 2 {
-            return None;
-        }
-        let step = range.step(width as u64);
+        // Preserve exact-offset recovery even when the client supplies all parallelism.
+        let step = if width == 1 {
+            range.len()
+        } else {
+            range.step(width as u64)
+        };
         let slots = width.min(range.len().div_ceil(step) as usize - 1) as u32;
         let workers = WORKERS.try_acquire_many(slots).ok()?;
         let memory = BUFFER
@@ -378,6 +387,7 @@ pub async fn send(
             range,
             step,
             Arc::new(Source {
+                group,
                 url: r.url().clone(),
                 headers,
                 etag: tag,
@@ -414,7 +424,9 @@ pub async fn send(
     let mut index = 1usize;
     let mut original = Some(r);
     loop {
-        while queue.len() < window - usize::from(original.is_some()) && rest.len() > 0 {
+        let share = window.min(src.group.share());
+        while queue.len() < share.saturating_sub(usize::from(original.is_some())) && rest.len() > 0
+        {
             let part = rest.take(step);
             let src = src.clone();
             let (tx, rx) = oneshot::channel();
@@ -429,6 +441,7 @@ pub async fn send(
         }
         if let Some(mut initial) = original.take() {
             if !stream_part(socket, &mut initial, 0, &mut cursor, first_part.end).await? {
+                drop(initial);
                 jobs.abort_all();
                 drop(queue);
                 return src
@@ -501,6 +514,7 @@ pub async fn send(
             }
         }
         let next = tune(window, width, retried, fetch, begin.elapsed());
+        src.group.feedback(next < window || retried);
         if width >= goal.load(Relaxed) {
             goal.store(
                 if next < window {

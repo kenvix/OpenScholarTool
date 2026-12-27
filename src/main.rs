@@ -1,3 +1,4 @@
+mod scheduler;
 mod segments;
 mod tunnel;
 mod health;

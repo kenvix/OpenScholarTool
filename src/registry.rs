@@ -190,6 +190,10 @@ async fn fetch_once(
         headers.remove("range");
         headers.remove("if-range");
     }
+    let client = (method == Method::GET
+        && host != "auth.docker.io"
+        && (host != "registry-1.docker.io" || url.path().contains("/blobs/")))
+    .then(|| scheduler::join(&url));
     let start = NEXT.fetch_add(1, Ordering::Relaxed) % ips.len();
     let service = health::service(host);
     let ready = health::routes(service, ips, start);
@@ -197,22 +201,33 @@ async fn fetch_once(
         Ipv4Addr,
         std::result::Result<Result<Response>, tokio::time::error::Elapsed>,
     )>::new();
-    let launch = |ip: Ipv4Addr| {
+    let launch = |ip: Ipv4Addr, slot: Option<std::sync::Arc<scheduler::Slot>>| {
         let future = request(ip, url.clone(), method.clone(), headers.clone());
         async move {
             let begin = std::time::Instant::now();
-            let result = timeout(Duration::from_secs(7), future).await;
+            let mut result = timeout(Duration::from_secs(7), future).await;
+            if let (Some(slot), Ok(Ok(response))) = (slot, &mut result) {
+                response.extensions_mut().insert(slot);
+            }
             let ok = matches!(&result, Ok(Ok(r)) if !retry(r.status()));
             health::record(service, ip, ok, begin.elapsed());
             (ip, result)
         }
     };
-    let initial = initial_width(host, path, ready.len());
+    let initial = if client.is_some() {
+        1
+    } else {
+        initial_width(host, path, ready.len())
+    };
     let mut sent = initial;
     let mut active = ready[..initial].to_vec();
     let mut tried = active.clone();
     for &ip in &active {
-        pending.spawn(launch(ip));
+        let slot = match &client {
+            Some(c) => Some(c.0.acquire().await),
+            None => None,
+        };
+        pending.spawn(launch(ip, slot));
     }
     let delay = Duration::from_millis(if sent == 2 { 1100 } else { 1800 });
     let mut next = tokio::time::Instant::now() + delay;
@@ -226,6 +241,8 @@ async fn fetch_once(
                 match outcome {
                     Ok(Ok(response)) if !retry(response.status()) => {
                         eprintln!("registry {host} {ip} {} attempts={sent} initial={}", response.status(), initial);
+                        let mut response=response;
+                        if let Some(client)=client {response.extensions_mut().insert(std::sync::Arc::new(client));}
                         return Ok((response,ip,headers,method==Method::GET));
                     }
                     Ok(Ok(response)) => eprintln!("registry {host} {ip} {}", response.status()),
@@ -239,9 +256,17 @@ async fn fetch_once(
             _ = tokio::time::sleep_until(next), if sent < attempts && pending.len() < ips.len().min(3) => {
                 let ready = health::routes(service,ips,start);
                 let ip = choose(&ready,ips,&active,&tried).context("no idle node")?;
+                let slot=match &client {
+                    None=>None,
+                    Some(c) if pending.is_empty()=>Some(c.0.acquire().await),
+                    Some(c)=>match c.0.spare(){
+                        Some(s)=>Some(s),
+                        None=>{next=tokio::time::Instant::now()+delay;continue;}
+                    }
+                };
                 active.push(ip);
                 tried.push(ip);
-                pending.spawn(launch(ip));
+                pending.spawn(launch(ip,slot));
                 sent += 1;
                 next = tokio::time::Instant::now()+delay;
             }
