@@ -87,6 +87,14 @@ docker compose restart openscholartool
 curl.exe -q --proxy http://127.0.0.1:7899 --cacert .\assets\roots.pem --ssl-revoke-best-effort -I https://github.com/
 ~~~
 
+## Docker Hub 只读反向代理
+
+设置 `SG_REGISTRY_LISTEN=127.0.0.1:19082` 可启动独立的 HTTP 接口。容器中可用 `0.0.0.0:19082`，并将端口映射设为 `127.0.0.1:19082:19082`。此接口默认关闭，没有客户端认证。仅在受信任的网络中使用，不能与代理用户名和密码同时启用。
+
+Nginx 向此接口发送 GET 或 HEAD，保留目标站点的 Host 和路径。认证请求使用 `auth.docker.io/token`，镜像请求使用 `registry-1.docker.io/v2/`，镜像层下载使用 Docker Hub 返回的受支持 CDN 地址。官方镜像的仓库路径和令牌 scope 均须包含 `library/`。Nginx 负责将认证地址改写为本站地址并处理镜像层重定向。
+
+此接口使用独立的 Docker 域名白名单，只连接动态获取的学术节点。等待响应头时，程序会按需向其他节点发起请求，遇到连接错误、超时或 HTTP 500、502、503、504 时重试。每个请求最多同时连接三个节点，最多尝试九次。收到有效响应后取消其余请求，开始传输正文后不再重试。普通 SOCKS5 和 CONNECT 连接不解析加密的 HTTP 内容。
+
 ## Windows 源码构建
 
 在项目目录打开 PowerShell 7，执行 cargo build --release --locked。首次使用时可创建配置，已有文件不会被覆盖。
