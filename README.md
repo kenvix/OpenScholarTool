@@ -65,7 +65,7 @@ OpenScholarTool 是一个用 Rust 编写的学术通道代理。它在本机提�
 
 ## 使用 Docker Compose
 
-在解压目录运行以下命令，或单独下载 [compose.yaml](https://github.com/kenvix/OpenScholarTool/blob/main/compose.yaml) 和 [.env.example](https://github.com/kenvix/OpenScholarTool/blob/main/.env.example)。如需固定版本，在 `.env` 中填写 `OST_IMAGE=kenvix/openscholartool:0.3.0`。
+在解压目录运行以下命令，或单独下载 [compose.yaml](https://github.com/kenvix/OpenScholarTool/blob/main/compose.yaml) 和 [.env.example](https://github.com/kenvix/OpenScholarTool/blob/main/.env.example)。如需固定版本，在 `.env` 中填写 `OST_IMAGE=kenvix/openscholartool:0.3.1`。
 
 ```powershell
 docker compose pull

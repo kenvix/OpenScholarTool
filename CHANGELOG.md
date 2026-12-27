@@ -1,3 +1,15 @@
+## OpenScholarTool v0.3.1
+
+只读镜像接口新增可选的匿名访问模式。设置 `SG_STRIP_CLIENT_CREDENTIALS=true` 后，代理只转发下载所需的请求头，按站点筛选查询参数，并自行申请 Docker Hub 的匿名只读授权。客户端即使已经登录，也只能通过该模式访问公开镜像。
+
+匿名模式下，`/v2/` 在本机直接返回 200，避免等待上游认证响应导致 Docker 连接超时。普通 SOCKS5 和 HTTP CONNECT 隧道保持透明转发。
+
+### 升级
+
+Compose 用户可将 `OST_IMAGE` 设为 `kenvix/openscholartool:0.3.1`，再执行 `docker compose pull` 和 `docker compose up -d --no-build`。匿名模式默认关闭，已有部署需在服务的环境变量中显式开启，并关闭 Nginx 对外的令牌入口。
+
+[使用与部署指南](https://github.com/kenvix/OpenScholarTool/blob/v0.3.1/README.md) · [与 v0.3.0 比较](https://github.com/kenvix/OpenScholarTool/compare/v0.3.0...v0.3.1)
+
 ## OpenScholarTool v0.3.0
 
 本版新增只读镜像下载服务，并为本地代理和镜像服务加入独立的节点健康检查。
