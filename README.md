@@ -115,15 +115,23 @@ services:
       SG_SEGMENT_PARALLELISM: "10"
 ```
 
-在宿主机上检查只读接口。未附带令牌时，Docker Hub 正常返回 `401` 和 `WWW-Authenticate`。
+在宿主机上检查只读接口。默认模式下，未附带令牌时，Docker Hub 正常返回 `401` 和 `WWW-Authenticate`。
 
 ```powershell
 curl.exe -i -H "Host: registry-1.docker.io" http://127.0.0.1:19082/v2/
 ```
 
+### 只允许匿名访问公开资源
+
+在上面的 Compose 覆盖文件中设置 `SG_STRIP_CLIENT_CREDENTIALS: "true"`，或在启动服务前设置同名环境变量。默认值为 `false`。此选项用于只读镜像接口，适用于 Docker Hub、GitHub 和 Hugging Face 等镜像请求。它不会解密独立的 SOCKS5 和 HTTP CONNECT 隧道。
+
+开启后，服务只从客户端请求头中选取 `Accept`、`Range`、`If-Range`、`If-None-Match` 和 `If-Modified-Since`。目标 Host 由服务根据允许的站点重建。Authorization、Proxy-Authorization、Cookie、API Key、仓库凭据、用户代理和自定义身份头均不转发。查询参数按站点筛选，下载 CDN 所需的签名参数会保留。请勿在路径或普通业务参数中放置个人凭据。
+
+Docker 的 `/v2/` 在本机返回 200。服务按仓库申请短期匿名只读授权，不使用客户端登录信息。此模式只支持公开镜像。Nginx 应关闭对外的令牌入口，清空 Authorization，设置 `proxy_pass_request_headers off`，并仅添加必要的下载请求头。访问日志应排除查询字符串、签名地址和认证头。保留官方镜像的 `library/` 路径改写即可，无需向用户返回认证挑战。
+
 ### 接入 Nginx
 
-将反向代理指向 `http://127.0.0.1:19082`。如果 Nginx 也在独立容器中，请通过受信任的容器网络访问服务名和容器端口。对外开放前限制请求方法及目标域名，不要直接透传站点 Cookie、用户凭据或任意上游响应头。
+以下认证转发规则适用于默认模式。将反向代理指向 `http://127.0.0.1:19082`。如果 Nginx 也在独立容器中，请通过受信任的容器网络访问服务名和容器端口。对外开放前限制请求方法及目标域名，不要直接透传站点 Cookie、用户凭据或任意上游响应头。
 
 | 请求类型 | Nginx 应处理的内容 |
 | --- | --- |
