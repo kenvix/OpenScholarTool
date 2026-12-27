@@ -128,26 +128,90 @@ async fn anonymous() -> std::io::Result<tokio::fs::File> {
 }
 
 impl Part {
-    async fn send(self, socket: &mut TcpStream) -> Result<bool> {
+    async fn send(
+        self,
+        socket: &mut TcpStream,
+        cursor: &mut u64,
+        end: u64,
+    ) -> Result<Option<bool>> {
         match self {
             Self::Memory(data, _permit) => {
                 write(socket, &data).await?;
-                Ok(false)
+                *cursor += data.len() as u64;
+                Ok(Some(false))
             }
             #[cfg(target_os = "linux")]
             Self::Disk(mut file) => {
                 use tokio::io::AsyncReadExt;
                 let mut buf = vec![0; 128 * 1024];
-                loop {
-                    let n = file.read(&mut buf).await?;
-                    if n == 0 {
-                        break;
+                while *cursor < end {
+                    let Ok(n) = file.read(&mut buf).await else {
+                        return Ok(None);
+                    };
+                    if n == 0 || n as u64 > end - *cursor {
+                        return Ok(None);
                     }
                     write(socket, &buf[..n]).await?;
+                    *cursor += n as u64;
                 }
-                Ok(true)
+                Ok(Some(true))
             }
         }
+    }
+}
+
+fn tune(window: usize, limit: usize, retried: bool, fetch: Duration, send: Duration) -> usize {
+    if retried || fetch > Duration::from_secs(7) || send > fetch.saturating_mul(2) {
+        window.saturating_sub(2).max(2)
+    } else if send < fetch / 2 {
+        (window + 1).min(limit)
+    } else {
+        window
+    }
+}
+static GOALS: [std::sync::atomic::AtomicUsize; 8] =
+    [const { std::sync::atomic::AtomicUsize::new(10) }; 8];
+
+async fn stream_part(
+    socket: &mut TcpStream,
+    r: &mut Response,
+    skip: u64,
+    cursor: &mut u64,
+    end: u64,
+) -> Result<bool> {
+    let mut discard = skip;
+    while *cursor < end {
+        let Ok(Ok(Some(chunk))) = timeout(Duration::from_secs(20), r.chunk()).await else {
+            return Ok(false);
+        };
+        let offset = discard.min(chunk.len() as u64);
+        discard -= offset;
+        let n = (chunk.len() as u64 - offset).min(end - *cursor);
+        if n > 0 {
+            write(socket, &chunk[offset as usize..(offset + n) as usize]).await?;
+            *cursor += n;
+        }
+    }
+    Ok(true)
+}
+
+fn resume_offset(status: u16, h: &HeaderMap, tag: &HeaderValue, want: Span) -> Option<u64> {
+    if h.get(header::ETAG)? != tag || h.contains_key(header::CONTENT_ENCODING) {
+        return None;
+    }
+    match status {
+        206 if span(206, h) == Some(want) => Some(0),
+        200 if h
+            .get(header::CONTENT_LENGTH)?
+            .to_str()
+            .ok()?
+            .parse::<u64>()
+            .ok()?
+            == want.total =>
+        {
+            Some(want.start)
+        }
+        _ => None,
     }
 }
 
@@ -175,6 +239,36 @@ struct Source {
     nodes: Vec<Ipv4Addr>,
 }
 impl Source {
+    async fn resume(&self, socket: &mut TcpStream, mut want: Span) -> Result<()> {
+        eprintln!("segments resume start={} end={}", want.start, want.end);
+        for &ip in self.nodes.iter().cycle().take(self.nodes.len().max(2) * 2) {
+            let mut h = self.headers.clone();
+            h.remove(header::IF_MODIFIED_SINCE);
+            h.remove(header::IF_NONE_MATCH);
+            h.insert(
+                header::RANGE,
+                format!("bytes={}-{}", want.start, want.end - 1).parse()?,
+            );
+            h.insert(header::IF_RANGE, self.etag.clone());
+            let Ok(Ok(mut r)) = timeout(
+                Duration::from_secs(10),
+                registry::request(ip, self.url.clone(), Method::GET, h),
+            )
+            .await
+            else {
+                continue;
+            };
+            let Some(skip) = resume_offset(r.status().as_u16(), r.headers(), &self.etag, want)
+            else {
+                continue;
+            };
+            if stream_part(socket, &mut r, skip, &mut want.start, want.end).await? {
+                return Ok(());
+            }
+        }
+        bail!("no upstream with matching file version")
+    }
+
     async fn read(&self, ip: Ipv4Addr, part: Span, disk: bool) -> Result<Part> {
         let mut headers = self.headers.clone();
         headers.insert(
@@ -205,7 +299,7 @@ impl Source {
         receive(r, &mut data, part.len()).await?;
         Ok(Part::Memory(data, budget))
     }
-    async fn download(&self, index: usize, part: Span) -> Result<Part> {
+    async fn download(&self, index: usize, part: Span) -> Result<(Part, bool)> {
         for i in 0..self.nodes.len().max(2) {
             let ip = self.nodes[(index + i) % self.nodes.len()];
             let _permit =
@@ -213,7 +307,7 @@ impl Source {
             if let Ok(Ok(data)) =
                 timeout(Duration::from_secs(20), self.read(ip, part, i == 0)).await
             {
-                return Ok(data);
+                return Ok((data, i != 0));
             }
         }
         bail!("no matching segment")
@@ -287,6 +381,17 @@ pub async fn send(
         return Ok(());
     };
     let size = rest.len();
+    let key = match health::service(&host) {
+        health::Service::Layers => 0,
+        health::Service::Registry => 1,
+        _ if host == "release-assets.githubusercontent.com" => 2,
+        _ => 3,
+    };
+    let goal = &GOALS[key * 2 + usize::from(src.nodes.len() == 1)];
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut window = width.min(goal.load(Relaxed));
+    let initial_window = window;
+    let mut cursor = rest.start;
     let node_count = src.nodes.len().min(width);
     let first_part = rest.take(step);
     let mut jobs = JoinSet::new();
@@ -295,38 +400,88 @@ pub async fn send(
     let mut index = 1usize;
     let mut original = Some(r);
     loop {
-        while queue.len() < width - usize::from(original.is_some()) && rest.len() > 0 {
+        while queue.len() < window - usize::from(original.is_some()) && rest.len() > 0 {
             let part = rest.take(step);
             let src = src.clone();
             let (tx, rx) = oneshot::channel();
             let id = index;
             jobs.spawn(async move {
-                let _ = tx.send(src.download(id, part).await);
+                let begin = std::time::Instant::now();
+                let download = src.download(id, part).await;
+                let _ = tx.send((download, begin.elapsed()));
             });
-            queue.push_back(rx);
+            queue.push_back((part, rx));
             index += 1;
         }
         if let Some(mut initial) = original.take() {
-            let mut count = first_part.len() as usize;
-            while count > 0 {
-                let block = timeout(Duration::from_secs(60), initial.chunk())
-                    .await??
-                    .context("short prefix")?;
-                let n = block.len().min(count);
-                write(socket, &block[..n]).await?;
-                count -= n;
+            if !stream_part(socket, &mut initial, 0, &mut cursor, first_part.end).await? {
+                jobs.abort_all();
+                drop(queue);
+                return src
+                    .resume(
+                        socket,
+                        Span {
+                            start: cursor,
+                            ..rest
+                        },
+                    )
+                    .await;
             }
             continue;
         }
-        let Some(rx) = queue.pop_front() else { break };
-        let data = rx.await??;
-        if data.send(socket).await? {
-            disk_parts += 1;
+        let Some((part, rx)) = queue.pop_front() else {
+            break;
+        };
+        let Ok(Ok((Ok((data, retried)), fetch))) = timeout(Duration::from_secs(12), rx).await
+        else {
+            jobs.abort_all();
+            drop(queue);
+            goal.store(window.saturating_sub(2).max(2), Relaxed);
+            return src
+                .resume(
+                    socket,
+                    Span {
+                        start: cursor,
+                        ..rest
+                    },
+                )
+                .await;
+        };
+        let begin = std::time::Instant::now();
+        match data.send(socket, &mut cursor, part.end).await? {
+            Some(true) => disk_parts += 1,
+            Some(false) => {}
+            None => {
+                jobs.abort_all();
+                drop(queue);
+                return src
+                    .resume(
+                        socket,
+                        Span {
+                            start: cursor,
+                            ..rest
+                        },
+                    )
+                    .await;
+            }
         }
+        let next = tune(window, width, retried, fetch, begin.elapsed());
+        if next < window || width >= goal.load(Relaxed) {
+            goal.store(
+                if next < window {
+                    next
+                } else {
+                    (next + 1).min(10)
+                },
+                Relaxed,
+            );
+        }
+        window = next;
         while jobs.try_join_next().is_some() {}
     }
+    ensure!(cursor == rest.end, "incomplete transfer");
     eprintln!(
-        "segments host={host} bytes={size} count={index} width={width} step={step} disk_parts={disk_parts} nodes={node_count}"
+        "segments host={host} bytes={size} count={index} width={width} window={initial_window}->{window} step={step} disk_parts={disk_parts} nodes={node_count}"
     );
     Ok(())
 }
@@ -344,7 +499,38 @@ mod tests {
         assert_eq!(file.metadata().await.unwrap().nlink(), 0);
     }
     #[test]
+    fn resume_must_match_version_and_position() {
+        let tag = HeaderValue::from_static("\"v1\"");
+        let mut h = HeaderMap::new();
+        let want = Span {
+            start: 37,
+            end: 80,
+            total: 100,
+        };
+        h.insert(header::ETAG, tag.clone());
+        h.insert(header::CONTENT_LENGTH, "43".parse().unwrap());
+        h.insert(header::CONTENT_RANGE, "bytes 37-79/100".parse().unwrap());
+        assert_eq!(resume_offset(206, &h, &tag, want), Some(0));
+        assert_eq!(
+            resume_offset(206, &h, &tag, Span { start: 38, ..want }),
+            None
+        );
+        h.insert(header::CONTENT_LENGTH, "100".parse().unwrap());
+        assert_eq!(resume_offset(200, &h, &tag, want), Some(37));
+        h.insert(header::ETAG, "v2".parse().unwrap());
+        assert_eq!(resume_offset(200, &h, &tag, want), None);
+    }
+    #[test]
     fn adaptive_width() {
+        assert_eq!(tune(8, 10, true, Duration::from_secs(1), Duration::ZERO), 6);
+        assert_eq!(
+            tune(6, 10, false, Duration::from_secs(1), Duration::ZERO),
+            7
+        );
+        assert_eq!(
+            tune(8, 10, false, Duration::from_secs(1), Duration::from_secs(4)),
+            6
+        );
         assert_eq!(width(4 * MIB, 10), 2);
         assert_eq!(width(10 * MIB, 10), 3);
         assert_eq!(width(32 * MIB, 10), 8);
