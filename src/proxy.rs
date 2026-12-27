@@ -178,21 +178,12 @@ async fn handle(stream: TcpStream, is_socks: bool, c: &Config, pool: &Shared) ->
     }
     let ips=pool.read().await.clone();
     let mut upstream=None;
-    if listed && !ips.is_empty(){
-        let start=pool::index(host,ips.len(),c.allow_all);
-        let connect=async {
-            for ip in health::routes(health::Service::Tunnel,&ips,start){
-                let attempt=async {
-                    if c.fallback {pool::probe(host,ip).await?;}
-                    Ok::<_,anyhow::Error>(TcpStream::connect((ip,443)).await?)
-                };
-                if let Ok(Ok(s))=timeout(c.dial().min(Duration::from_secs(3)),attempt).await{
-                    return Some(s);
-                }
-            }
-            None
-        };
-        upstream=timeout(c.dial(),connect).await.ok().flatten();
+    let mut attempts=0;
+    if listed && !ips.is_empty() {
+        if let Some((socket,count))=tunnel::connect(host,&ips,c).await {
+            upstream=Some(socket);
+            attempts=count;
+        }
     }
     if upstream.is_none() && c.fallback{
         upstream=timeout(c.dial(),direct(host,c)).await.ok().and_then(Result::ok);
@@ -209,7 +200,8 @@ async fn handle(stream: TcpStream, is_socks: bool, c: &Config, pool: &Shared) ->
     )
     .await??;
     let (out, input) = relay(r, up).await?;
-    eprintln!("{host} {ip} sent={out} received={input}");
+    let protocol=if is_socks {"SOCKS5"} else {"CONNECT"};
+    eprintln!("{host} {ip} sent={out} received={input} protocol={protocol} attempts={attempts}");
     Ok(())
 }
 pub async fn serve(c: Config, ips: pool::Pool) -> Result<()> {

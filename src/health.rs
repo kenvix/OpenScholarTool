@@ -70,7 +70,7 @@ fn sort(table: &Table, s: Service, ips: &mut pool::Pool) {
         (
             v.failures,
             if s == Service::Tunnel {
-                0
+                v.latency / 25
             } else {
                 v.latency / 250
             },
