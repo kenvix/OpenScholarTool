@@ -12,6 +12,23 @@ fn allowed(host: &str, path: &str) -> bool {
     if !path.starts_with('/') || path.starts_with("//") || path.contains(['\\', '#']) {
         return false;
     }
+    if matches!(
+        host,
+        "github.com"
+            | "api.github.com"
+            | "raw.githubusercontent.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "codeload.github.com"
+            | "huggingface.co"
+            | "hf.co"
+    ) || ((host.ends_with(".hf.co") || host.ends_with(".huggingface.co"))
+        && host
+            .bytes()
+            .all(|v| v.is_ascii_alphanumeric() || b".-".contains(&v)))
+    {
+        return true;
+    }
     match host {
         "registry-1.docker.io" => path.starts_with("/v2/"),
         "auth.docker.io" => path.split('?').next() == Some("/token"),
@@ -29,7 +46,12 @@ fn retry(status: StatusCode) -> bool {
     matches!(status.as_u16(), 500 | 502 | 503 | 504)
 }
 
-async fn request(ip: Ipv4Addr, url: Url, method: Method, headers: HeaderMap) -> Result<Response> {
+pub(super) async fn request(
+    ip: Ipv4Addr,
+    url: Url,
+    method: Method,
+    headers: HeaderMap,
+) -> Result<Response> {
     let mut builder = Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -92,7 +114,7 @@ fn choose(
         .copied()
 }
 
-async fn fetch(raw: &[u8], ips: &[Ipv4Addr]) -> Result<Response> {
+async fn fetch(raw: &[u8], ips: &[Ipv4Addr]) -> Result<(Response, Ipv4Addr, HeaderMap, bool)> {
     let mut fields = [httparse::EMPTY_HEADER; 64];
     let mut req = httparse::Request::new(&mut fields);
     ensure!(req.parse(raw)?.is_complete(), "incomplete header");
@@ -169,7 +191,7 @@ async fn fetch(raw: &[u8], ips: &[Ipv4Addr]) -> Result<Response> {
                 match outcome {
                     Ok(Ok(response)) if !retry(response.status()) => {
                         eprintln!("registry {host} {ip} {} attempts={sent} initial={}", response.status(), initial);
-                        return Ok(response);
+                        return Ok((response,ip,headers,method==Method::GET));
                     }
                     Ok(Ok(response)) => eprintln!("registry {host} {ip} {}", response.status()),
                     _ => eprintln!("registry {host} {ip} connection failed or timed out"),
@@ -204,7 +226,7 @@ pub async fn handle(mut socket: TcpStream, ips: std::sync::Arc<pool::Pool>) -> R
         Ok::<_, anyhow::Error>(())
     })
     .await??;
-    let mut response = match fetch(&raw, &ips).await {
+    let (response, ip, headers, get) = match fetch(&raw, &ips).await {
         Ok(r) => r,
         Err(_) => {
             socket
@@ -220,6 +242,8 @@ pub async fn handle(mut socket: TcpStream, ips: std::sync::Arc<pool::Pool>) -> R
         if matches!(
             key.as_str(),
             "content-type"
+                | "content-disposition"
+                | "content-encoding"
                 | "content-length"
                 | "content-range"
                 | "accept-ranges"
@@ -241,10 +265,7 @@ pub async fn handle(mut socket: TcpStream, ips: std::sync::Arc<pool::Pool>) -> R
     }
     out.extend_from_slice(b"\r\n");
     socket.write_all(&out).await?;
-    while let Some(chunk) = timeout(Duration::from_secs(120), response.chunk()).await?? {
-        socket.write_all(&chunk).await?;
-    }
-    Ok(())
+    segments::send(&mut socket, response, &ips, ip, headers, get).await
 }
 
 #[test]

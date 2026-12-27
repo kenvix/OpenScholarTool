@@ -1,3 +1,4 @@
+mod segments;
 mod tunnel;
 mod health;
 mod registry;

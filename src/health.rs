@@ -13,12 +13,15 @@ pub enum Service {
     Registry,
     Auth,
     Layers,
+    Web,
 }
 pub fn service(host: &str) -> Service {
     match host {
         "registry-1.docker.io" => Service::Registry,
         "auth.docker.io" => Service::Auth,
-        _ => Service::Layers,
+        "production.cloudflare.docker.com" | "production.cloudfront.docker.com" => Service::Layers,
+        _ if host.ends_with(".r2.cloudflarestorage.com") => Service::Layers,
+        _ => Service::Web,
     }
 }
 #[derive(Default, Clone, Copy)]
