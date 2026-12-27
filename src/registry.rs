@@ -73,6 +73,25 @@ fn initial_width(host: &str, path: &str, nodes: usize) -> usize {
     nodes.min(if metadata { 2 } else { 1 })
 }
 
+fn choose(
+    healthy: &[Ipv4Addr],
+    all: &[Ipv4Addr],
+    active: &[Ipv4Addr],
+    tried: &[Ipv4Addr],
+) -> Option<Ipv4Addr> {
+    let free = |ip: &&Ipv4Addr| !active.contains(ip);
+    healthy
+        .iter()
+        .filter(free)
+        .min_by_key(|ip| tried.iter().filter(|past| past == ip).count())
+        .or_else(|| {
+            all.iter()
+                .filter(free)
+                .min_by_key(|ip| tried.iter().filter(|past| past == ip).count())
+        })
+        .copied()
+}
+
 async fn fetch(raw: &[u8], ips: &[Ipv4Addr]) -> Result<Response> {
     let mut fields = [httparse::EMPTY_HEADER; 64];
     let mut req = httparse::Request::new(&mut fields);
@@ -116,13 +135,12 @@ async fn fetch(raw: &[u8], ips: &[Ipv4Addr]) -> Result<Response> {
     }
     let start = NEXT.fetch_add(1, Ordering::Relaxed) % ips.len();
     let service = health::service(host);
-    let ips = health::routes(service, ips, start);
+    let ready = health::routes(service, ips, start);
     let mut pending = tokio::task::JoinSet::<(
         Ipv4Addr,
         std::result::Result<Result<Response>, tokio::time::error::Elapsed>,
     )>::new();
-    let launch = |offset: usize| {
-        let ip = ips[offset % ips.len()];
+    let launch = |ip: Ipv4Addr| {
         let future = request(ip, url.clone(), method.clone(), headers.clone());
         async move {
             let begin = std::time::Instant::now();
@@ -132,9 +150,12 @@ async fn fetch(raw: &[u8], ips: &[Ipv4Addr]) -> Result<Response> {
             (ip, result)
         }
     };
-    let mut sent = initial_width(host, path, ips.len());
-    for offset in 0..sent {
-        pending.spawn(launch(offset));
+    let initial = initial_width(host, path, ready.len());
+    let mut sent = initial;
+    let mut active = ready[..initial].to_vec();
+    let mut tried = active.clone();
+    for &ip in &active {
+        pending.spawn(launch(ip));
     }
     let delay = Duration::from_millis(if sent == 2 { 1100 } else { 1800 });
     let mut next = tokio::time::Instant::now() + delay;
@@ -144,9 +165,10 @@ async fn fetch(raw: &[u8], ips: &[Ipv4Addr]) -> Result<Response> {
             biased;
             Some(result) = pending.join_next(), if !pending.is_empty() => {
                 let (ip, outcome) = result?;
+                active.retain(|v| *v!=ip);
                 match outcome {
                     Ok(Ok(response)) if !retry(response.status()) => {
-                        eprintln!("registry {host} {ip} {} attempts={sent} initial={}", response.status(), initial_width(host, path, ips.len()));
+                        eprintln!("registry {host} {ip} {} attempts={sent} initial={}", response.status(), initial);
                         return Ok(response);
                     }
                     Ok(Ok(response)) => eprintln!("registry {host} {ip} {}", response.status()),
@@ -158,7 +180,11 @@ async fn fetch(raw: &[u8], ips: &[Ipv4Addr]) -> Result<Response> {
                 }
             }
             _ = tokio::time::sleep_until(next), if sent < attempts && pending.len() < ips.len().min(3) => {
-                pending.spawn(launch(sent));
+                let ready = health::routes(service,ips,start);
+                let ip = choose(&ready,ips,&active,&tried).context("no idle node")?;
+                active.push(ip);
+                tried.push(ip);
+                pending.spawn(launch(ip));
                 sent += 1;
                 next = tokio::time::Instant::now()+delay;
             }
@@ -254,4 +280,13 @@ fn parallel_metadata_and_staggered_layers() {
         initial_width("production.cloudfront.docker.com", "/layer", 4),
         1
     );
+}
+
+#[test]
+fn live_retry_selection() {
+    let [a, b, c] = [1, 2, 3].map(|n| Ipv4Addr::new(192, 0, 2, n));
+    let pool = [a, b, c];
+    assert_eq!(choose(&[a], &pool, &[a], &[a]), Some(b));
+    assert_eq!(choose(&[a, c], &pool, &[b], &[a, b]), Some(c));
+    assert_eq!(choose(&[a, c], &pool, &pool, &pool), None);
 }
