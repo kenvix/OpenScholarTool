@@ -1,3 +1,16 @@
+## OpenScholarTool v0.3.2
+
+- Hugging Face 带有 `download=true` 或 `download=1` 的文件页自动使用下载路径，保留 Xet 签名链接与断点续传。
+- 镜像请求原样转发 URL 查询串，包括重复参数、空值和签名。请勿在 URL 中放置个人凭据。
+- 请求头改用黑名单，拦截常见认证、会话、客户端身份及逐跳头，保留普通扩展头。公开镜像站建议开启 `SG_STRIP_CLIENT_CREDENTIALS=true`。
+- 各平台构建完成后分别追加发行包。Docker Hub 的两个架构独立发布，无需等待 macOS 构建。
+
+### 升级
+
+将 Compose 镜像固定为 `kenvix/openscholartool:0.3.2`，再执行 `docker compose pull` 和 `docker compose up -d --no-build`。从 v0.3.0 升级时，可参考[匿名镜像配置](https://github.com/kenvix/OpenScholarTool/blob/v0.3.2/README.md#只允许匿名访问公开资源)。
+
+[构建进度](https://github.com/kenvix/OpenScholarTool/actions/workflows/release.yml) · [与 v0.3.0 比较](https://github.com/kenvix/OpenScholarTool/compare/v0.3.0...v0.3.2)
+
 ## OpenScholarTool v0.3.1
 
 只读镜像接口新增可选的匿名访问模式。设置 `SG_STRIP_CLIENT_CREDENTIALS=true` 后，代理只转发下载所需的请求头，按站点筛选查询参数，并自行申请 Docker Hub 的匿名只读授权。客户端即使已经登录，也只能通过该模式访问公开镜像。

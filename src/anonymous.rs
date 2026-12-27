@@ -15,103 +15,179 @@ pub fn enabled() -> Result<bool> {
         Err(_) => bail!("invalid credential policy"),
     }
 }
+fn compact(name: &str) -> String {
+    name.bytes()
+        .filter(u8::is_ascii_alphanumeric)
+        .map(|b| b.to_ascii_lowercase() as char)
+        .collect()
+}
+
+fn sensitive(key: &str) -> bool {
+    [
+        "auth",
+        "token",
+        "cookie",
+        "secret",
+        "password",
+        "passwd",
+        "apikey",
+        "accesskey",
+        "privatekey",
+        "clientkey",
+        "session",
+        "credential",
+        "signature",
+        "bearer",
+        "jwt",
+        "csrf",
+        "xsrf",
+        "ticket",
+        "registryconfig",
+        "clientcert",
+        "securitykey",
+        "saml",
+        "openid",
+        "identity",
+        "assertion",
+        "clientid",
+        "account",
+        "userid",
+        "username",
+        "email",
+        "impersonate",
+        "remoteuser",
+        "realip",
+        "forwarded",
+        "proxyauth",
+        "clientip",
+        "signedheaders",
+        "webhook",
+        "passwordreset",
+        "passphrase",
+    ]
+    .iter()
+    .any(|word| key.contains(word))
+        || matches!(
+            key,
+            "key"
+                | "sig"
+                | "pwd"
+                | "sid"
+                | "otp"
+                | "code"
+                | "state"
+                | "user"
+                | "login"
+                | "xuser"
+                | "xkey"
+                | "xuid"
+                | "xpassword"
+                | "xamzcredential"
+                | "xregistryconfig"
+        )
+}
 pub fn forward(name: &str, host: &str, value: &[u8], strip: bool) -> bool {
-    matches!(
-        name,
-        "accept" | "range" | "if-range" | "if-none-match" | "if-modified-since"
-    ) || (!strip
-        && (name == "user-agent"
-            || (name == "authorization"
-                && host == "registry-1.docker.io"
-                && value.starts_with(b"Bearer "))))
+    let key = compact(name);
+    if !strip && key == "authorization" {
+        return name.eq_ignore_ascii_case("authorization")
+            && host == "registry-1.docker.io"
+            && value.starts_with(b"Bearer ");
+    }
+    if sensitive(&key)
+        || key.ends_with("key")
+        || key.ends_with("user")
+        || [
+            "proxy",
+            "xoriginal",
+            "xrewrite",
+            "xhttpmethod",
+            "xmethodoverride",
+            "xaccel",
+            "xssl",
+            "xclient",
+            "xremote",
+            "xenvoy",
+            "xregistry",
+            "xamz",
+            "xgoog",
+            "xms",
+            "sec",
+            "cf",
+            "trueclient",
+            "xvercel",
+            "xazure",
+            "xforward",
+            "xapikey",
+            "xaccess",
+            "xsession",
+            "xinternal",
+            "xreal",
+            "xcsr",
+            "xtrace",
+            "xb3",
+            "xrequested",
+            "xclusterclient",
+        ]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+        || matches!(
+            key.as_str(),
+            "host"
+                | "connection"
+                | "keepalive"
+                | "upgrade"
+                | "contentlength"
+                | "transferencoding"
+                | "te"
+                | "trailer"
+                | "expect"
+                | "via"
+                | "referer"
+                | "origin"
+                | "acceptencoding"
+                | "contentencoding"
+                | "useragent"
+                | "traceparent"
+                | "tracestate"
+                | "baggage"
+                | "dpop"
+                | "xrequestid"
+                | "xcorrelationid"
+                | "maxforwards"
+                | "rangeunit"
+                | "xhost"
+                | "xurl"
+                | "xscheme"
+                | "xoriginalurl"
+                | "serviceworker"
+                | "fastlyclientip"
+                | "cdnloop"
+        )
+    {
+        return false;
+    }
+    let first = value.trim_ascii_start();
+    ![
+        b"Bearer ".as_slice(),
+        b"Basic ",
+        b"Digest ",
+        b"Negotiate ",
+        b"NTLM ",
+        b"AWS4-HMAC-SHA256 ",
+        b"ghp_",
+        b"github_pat_",
+        b"glpat-",
+        b"hf_",
+        b"eyJ",
+    ]
+    .iter()
+    .any(|prefix| {
+        first
+            .get(..prefix.len())
+            .is_some_and(|v| v.eq_ignore_ascii_case(prefix))
+    })
 }
-pub fn clean(url: &mut Url) {
-    let host = url.host_str().unwrap_or_default();
-    let docker = host == "registry-1.docker.io";
-    let xet = host.ends_with(".hf.co") && url.path().starts_with("/xet-bridge-");
-    let signed = matches!(
-        host,
-        "release-assets.githubusercontent.com"
-            | "objects.githubusercontent.com"
-            | "production.cloudflare.docker.com"
-            | "production.cloudfront.docker.com"
-    ) || host.ends_with(".r2.cloudflarestorage.com")
-        || host.ends_with(".hf.co")
-        || host.ends_with(".huggingface.co");
-    let Some(query) = url.query() else { return };
-    // Preserve the original encoding of signed download URLs.
-    let kept = query
-        .split('&')
-        .filter(|pair| {
-            let Some((key, _)) = pair.split_once('=') else {
-                return false;
-            };
-            let key = key.to_ascii_lowercase();
-            if docker {
-                return matches!(key.as_str(), "n" | "last" | "artifacttype");
-            }
-            (xet && matches!(key.as_str(), "xip" | "hash-algorithm"))
-                || matches!(
-                    key.as_str(),
-                    "download"
-                        | "raw"
-                        | "ref"
-                        | "revision"
-                        | "page"
-                        | "per_page"
-                        | "recursive"
-                        | "expand"
-                        | "format"
-                        | "filename"
-                        | "response-content-disposition"
-                        | "response-content-type"
-                )
-                || signed
-                    && matches!(
-                        key.as_str(),
-                        "expires"
-                            | "signature"
-                            | "key-pair-id"
-                            | "policy"
-                            | "user_id"
-                            | "x-id"
-                            | "x-xet-cas-uid"
-                            | "x-xet-signed-range"
-                            | "x-amz-algorithm"
-                            | "x-amz-credential"
-                            | "x-amz-date"
-                            | "x-amz-expires"
-                            | "x-amz-signedheaders"
-                            | "x-amz-signature"
-                            | "x-amz-security-token"
-                            | "x-amz-content-sha256"
-                            | "x-amz-checksum-mode"
-                            | "sp"
-                            | "sv"
-                            | "sr"
-                            | "se"
-                            | "st"
-                            | "spr"
-                            | "sig"
-                            | "skt"
-                            | "ske"
-                            | "sks"
-                            | "skv"
-                            | "sktid"
-                            | "skoid"
-                            | "rscd"
-                            | "rsct"
-                            | "jwt"
-                            | "response-cache-control"
-                            | "response-content-encoding"
-                            | "response-content-language"
-                            | "response-expires"
-                    )
-        })
-        .collect::<Vec<_>>()
-        .join("&");
-    url.set_query((!kept.is_empty()).then_some(kept.as_str()));
-}
+
 fn repository(path: &str) -> Option<&str> {
     let tail = path.strip_prefix("/v2/")?;
     let (prefix, item) = tail.rsplit_once('/')?;
@@ -241,19 +317,32 @@ fn strip_credentials() {
         Some("library/mysql")
     );
     assert!(repository("/v2/repo:push/manifests/latest").is_none());
-    let mut url=Url::parse("https://registry-1.docker.io/v2/test/tags/list?n=10&account=demo&access_token=example&%74oken=example").unwrap();
-    clean(&mut url);
-    assert_eq!(url.query(), Some("n=10"));
-    let mut url = Url::parse(
-        "https://release-assets.githubusercontent.com/file?sig=a%2Bb&api_key=example&se=123",
-    )
-    .unwrap();
-    clean(&mut url);
-    assert_eq!(url.query(), Some("sig=a%2Bb&se=123"));
-    let mut xet=Url::parse("https://us.aws.cdn.hf.co/xet-bridge-us/a/b?xip=1&Policy=ab%2Bc&token=example&Hash-Algorithm=sha256&Signature=ab%2Fcd").unwrap();
-    clean(&mut xet);
-    assert_eq!(
-        xet.query(),
-        Some("xip=1&Policy=ab%2Bc&Hash-Algorithm=sha256&Signature=ab%2Fcd")
-    );
+}
+
+#[test]
+fn extension_headers() {
+    for name in [
+        "X-Api_Key",
+        "X.My.Auth.Token",
+        "X-Forwarded-Host",
+        "X-HTTP-Method-Override",
+        "X-Client-Cert",
+        "X-Csrf-Token",
+        "Proxy-Connection",
+        "Transfer-Encoding",
+        "X-Private-Key",
+        "X-Registry-Config",
+        "X-Custom-Secret",
+        "Cookie",
+        "X-Real-IP",
+    ] {
+        assert!(!forward(name, "github.com", b"test", true), "{name}");
+    }
+    assert!(forward("x-download-version", "github.com", b"test", true));
+    assert!(!forward(
+        "x-download-version",
+        "github.com",
+        b"Bearer example",
+        true
+    ));
 }

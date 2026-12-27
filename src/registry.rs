@@ -203,6 +203,7 @@ async fn fetch(
     }
     next.extend_from_slice(b"\r\n");
     drop(first);
+    // The upstream supplied this signed Xet URL. Only download headers were copied.
     fetch_validated(&next, ips, strip).await
 }
 
@@ -250,15 +251,25 @@ async fn fetch_once(
     );
     let mut url = Url::parse(&format!("https://{host}{path}"))?;
     resolve_download(&mut url);
-    if strip {
-        anonymous::clean(&mut url);
-    }
     ensure!(
         url.host_str() == Some(host) && allowed(host, url.path()),
         "invalid normalized path"
     );
     let mut headers = HeaderMap::new();
+    let hop: Vec<_> = req
+        .headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("connection"))
+        .flat_map(|h| h.value.split(|c| *c == b','))
+        .map(|v| v.trim_ascii())
+        .collect();
     for h in req.headers.iter() {
+        if hop
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(h.name.as_bytes()))
+        {
+            continue;
+        }
         let key = h.name.to_ascii_lowercase();
         if anonymous::forward(&key, host, h.value, strip) {
             headers.append(
@@ -533,4 +544,18 @@ fn conditional_range_validators() {
     assert!(!if_range_matches(&req, &res));
     req.insert("if-range", "W/\"v1\"".parse().unwrap());
     assert!(!if_range_matches(&req, &res));
+}
+
+#[test]
+fn preserve_query_during_download_resolution() {
+    let query = "download=true&xip=1&Policy=a%2Bb%3D&Signature=%2f%2B&Hash-Algorithm=sha256&token=example&flag&empty=&a=+&a=2&&";
+    for (host, path) in [
+        ("huggingface.co", "/owner/model/blob/main/file"),
+        ("us.aws.cdn.hf.co", "/xet-bridge-us/a/b"),
+        ("registry-1.docker.io", "/v2/org/image/tags/list"),
+    ] {
+        let mut url = Url::parse(&format!("https://{host}{path}?{query}")).unwrap();
+        resolve_download(&mut url);
+        assert_eq!(url.query(), Some(query));
+    }
 }

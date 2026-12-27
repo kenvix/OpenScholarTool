@@ -65,7 +65,7 @@ OpenScholarTool 是一个用 Rust 编写的学术通道代理。它在本机提�
 
 ## 使用 Docker Compose
 
-在解压目录运行以下命令，或单独下载 [compose.yaml](https://github.com/kenvix/OpenScholarTool/blob/main/compose.yaml) 和 [.env.example](https://github.com/kenvix/OpenScholarTool/blob/main/.env.example)。如需固定版本，在 `.env` 中填写 `OST_IMAGE=kenvix/openscholartool:0.3.1`。
+在解压目录运行以下命令，或单独下载 [compose.yaml](https://github.com/kenvix/OpenScholarTool/blob/main/compose.yaml) 和 [.env.example](https://github.com/kenvix/OpenScholarTool/blob/main/.env.example)。如需固定版本，在 `.env` 中填写 `OST_IMAGE=kenvix/openscholartool:0.3.2`。
 
 ```powershell
 docker compose pull
@@ -125,9 +125,11 @@ curl.exe -i -H "Host: registry-1.docker.io" http://127.0.0.1:19082/v2/
 
 在上面的 Compose 覆盖文件中设置 `SG_STRIP_CLIENT_CREDENTIALS: "true"`，或在启动服务前设置同名环境变量。默认值为 `false`。此选项用于只读镜像接口，适用于 Docker Hub、GitHub 和 Hugging Face 等镜像请求。它不会解密独立的 SOCKS5 和 HTTP CONNECT 隧道。
 
-开启后，服务只从客户端请求头中选取 `Accept`、`Range`、`If-Range`、`If-None-Match` 和 `If-Modified-Since`。目标 Host 由服务根据允许的站点重建。Authorization、Proxy-Authorization、Cookie、API Key、仓库凭据、用户代理和自定义身份头均不转发。查询参数按站点筛选，下载 CDN 所需的签名参数会保留。请勿在路径或普通业务参数中放置个人凭据。
+请求头采用黑名单。代理会过滤常见认证、会话、API 密钥、客户端身份、代理控制字段及 Connection 指定的逐跳头，并拦截带常见令牌前缀的值。普通扩展头可以通过。跨站下载跳转仅携带下载和缓存协商所需的字段。黑名单无法识别所有自定义凭据，请勿将私密信息放在普通业务头中。
 
-Docker 的 `/v2/` 在本机返回 200。服务按仓库申请短期匿名只读授权，不使用客户端登录信息。此模式只支持公开镜像。Nginx 应关闭对外的令牌入口，清空 Authorization，设置 `proxy_pass_request_headers off`，并仅添加必要的下载请求头。访问日志应排除查询字符串、签名地址和认证头。保留官方镜像的 `library/` 路径改写即可，无需向用户返回认证挑战。
+**URL 查询串会原样转发。** 代理不筛选参数名，也不重新排列重复参数。URL 中的令牌、密钥和签名会一同到达目标站点，请勿把个人凭据放进镜像链接。访问日志应省略查询串。Hugging Face 文件页带有 `download=true` 或 `download=1` 时，代理将路径中的 `/blob/` 转换为 `/resolve/` 并处理 Xet 下载跳转。也可以直接使用 `/resolve/` 链接。
+
+Docker 的 `/v2/` 在本机返回 200。服务按仓库申请短期匿名只读授权，不使用客户端登录信息。此模式只支持公开镜像。Nginx 应关闭对外的令牌入口，清空 Authorization，清空 Cookie、代理认证及客户端身份头，并在跨站跳转时关闭原始请求头转发。访问日志应排除查询字符串、签名地址和认证头。保留官方镜像的 `library/` 路径改写即可，无需向用户返回认证挑战。
 
 ### 接入 Nginx
 
@@ -187,4 +189,4 @@ cargo test --release --locked
 cargo test --release --locked --test cli live_channel -- --ignored --nocapture
 ```
 
-[发布工作流](https://github.com/kenvix/OpenScholarTool/actions/workflows/release.yml) 为 Windows、macOS 和 Linux 构建 x86_64 与 ARM64 版本，另提供 Linux ARMv7 硬浮点、MIPS 和 MIPS64 大小端版本。ARM 与 MIPS 同时提供 O3 和 Oz。推送稳定版标签后，CI 将压缩包上传至 GitHub Releases，并向 Docker Hub 发布 Linux amd64、arm64 双架构镜像及 `latest` 标签。
+[发布工作流](https://github.com/kenvix/OpenScholarTool/actions/workflows/release.yml) 为 Windows、macOS 和 Linux 构建 x86_64 与 ARM64 版本，另提供 Linux ARMv7 硬浮点、MIPS 和 MIPS64 大小端版本。ARM 与 MIPS 同时提供 O3 和 Oz。推送版本标签后，CI 先创建或更新 GitHub Release。每个目标完成构建和相应测试后立即上传自己的压缩包。Docker Hub 的架构标签分别发布，amd64 和 arm64 镜像就绪后即合并为版本标签，稳定版同时更新 `latest`。

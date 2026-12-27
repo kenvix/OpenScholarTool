@@ -7,7 +7,41 @@ on:
 permissions:
   contents: read
 jobs:
+  release:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Create or update the release for this tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notmatch '^v\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?$') { throw 'Invalid version' }
+          $version = $tag.Substring(1)
+          if ((Get-Content Cargo.toml -Raw) -notmatch ('(?m)^version\s*=\s*"' + [regex]::Escape($version) + '"\s*$')) { throw 'Tag and Cargo version differ' }
+          $entry = ((Get-Content CHANGELOG.md -Raw) -split '(?m)(?=^## OpenScholarTool v)' | Where-Object { $_.StartsWith("## OpenScholarTool $tag`n") -or $_.StartsWith("## OpenScholarTool $tag`r`n") }) | Select-Object -First 1
+          if (!$entry) { $entry = "OpenScholarTool $tag" }
+          $file = Join-Path $env:RUNNER_TEMP 'notes.md'
+          Set-Content -LiteralPath $file -Value $entry -Encoding utf8NoBOM
+          $options = @('--repo',$env:GITHUB_REPOSITORY,'--title',"OpenScholarTool $tag",'--notes-file',$file)
+          if ($version.Contains('-')) { $options += '--prerelease' }
+          $PSNativeCommandUseErrorActionPreference = $false
+          gh release view $tag --repo $env:GITHUB_REPOSITORY --json tagName 2>$null
+          $exists = $LASTEXITCODE -eq 0
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($exists) { gh release edit $tag @options } else { gh release create $tag --verify-tag @options }
+
   build:
+    needs: release
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -32,6 +66,8 @@ jobs:
       CROSS_PREFIX: ${{ matrix.cc }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Setup toolchain
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -75,13 +111,24 @@ jobs:
           }
       - if: ${{ !matrix.cross }}
         run: cargo test --release --locked --target ${{ matrix.target }}
+      - name: Attach this target to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $files = @(Get-ChildItem -LiteralPath dist -File | ForEach-Object FullName)
+          if (!$files.Count) { throw 'No archives for this target' }
+          gh release upload $env:GITHUB_REF_NAME @files --repo $env:GITHUB_REPOSITORY --clobber
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
   container:
+    needs: release
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { os: ubuntu-24.04, arch: amd64 }
@@ -92,55 +139,43 @@ jobs:
       - run: docker compose config --quiet
       - run: docker build -t ost:test .
       - run: docker run --rm ost:test domains
-      - run: docker save -o image.tar ost:test
+      - uses: docker/login-action@v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+      - name: Publish this architecture
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $image = "kenvix/openscholartool:$($env:GITHUB_REF_NAME.Substring(1))-${{ matrix.arch }}"
+          docker tag ost:test $image
+          docker push $image
+      - if: "!startsWith(github.ref, 'refs/tags/v')"
+        run: docker save -o image.tar ost:test
       - uses: actions/upload-artifact@v7
+        if: "!startsWith(github.ref, 'refs/tags/v')"
         with:
           name: image-${{ matrix.arch }}
           path: image.tar
           retention-days: 1
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, container]
+    needs: container
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write
     steps:
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: '*-*-*'
-          merge-multiple: true
-          path: dist
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: 'image-*'
-          path: images
       - uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
       - uses: docker/setup-buildx-action@v4
-      - name: Publish multi-platform image and release
+      - name: Publish the multi-platform image
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $tag = $env:GITHUB_REF_NAME
-          if ($tag -notmatch '^v\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?$') { throw 'Invalid version' }
-          $files = @(Get-ChildItem dist -File | ForEach-Object FullName)
-          if ($files.Count -ne 19) { throw 'Expected 19 archives' }
+          $version = $env:GITHUB_REF_NAME.Substring(1)
           $repo = 'kenvix/openscholartool'
-          $version = $tag.Substring(1)
-          foreach ($arch in 'amd64','arm64') {
-            docker load -i "images/image-$arch/image.tar"
-            docker tag ost:test "${repo}:$version-$arch"
-            docker push "${repo}:$version-$arch"
-          }
           $tags = @('-t', "${repo}:$version")
-          $release = @()
-          if ($version.Contains('-')) { $release += '--prerelease' } else { $tags += @('-t', "${repo}:latest") }
+          if (!$version.Contains('-')) { $tags += @('-t', "${repo}:latest") }
           docker buildx imagetools create @tags "${repo}:$version-amd64" "${repo}:$version-arm64"
-          gh release create $tag @files --repo $env:GITHUB_REPOSITORY --verify-tag --title "OpenScholarTool $tag" --generate-notes @release
-
-
-
