@@ -78,6 +78,67 @@ fn span(status: u16, h: &HeaderMap) -> Option<Span> {
     }
 }
 
+enum Part {
+    Memory(Vec<u8>),
+    #[cfg(target_os = "linux")]
+    Disk(tokio::fs::File),
+}
+
+#[cfg(target_os = "linux")]
+async fn anonymous() -> std::io::Result<tokio::fs::File> {
+    let dir = std::env::var_os("SG_SEGMENT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    tokio::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_TMPFILE | libc::O_CLOEXEC)
+        .open(dir)
+        .await
+}
+
+impl Part {
+    async fn send(self, socket: &mut TcpStream) -> Result<bool> {
+        match self {
+            Self::Memory(data) => {
+                write(socket, &data).await?;
+                Ok(false)
+            }
+            #[cfg(target_os = "linux")]
+            Self::Disk(mut file) => {
+                use tokio::io::AsyncReadExt;
+                let mut buf = vec![0; 128 * 1024];
+                loop {
+                    let n = file.read(&mut buf).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    write(socket, &buf[..n]).await?;
+                }
+                Ok(true)
+            }
+        }
+    }
+}
+
+async fn receive<W: tokio::io::AsyncWrite + Unpin>(
+    mut r: Response,
+    mut writer: W,
+    len: u64,
+) -> Result<()> {
+    let mut remaining = len;
+    while let Some(chunk) = r.chunk().await? {
+        remaining = remaining
+            .checked_sub(chunk.len() as u64)
+            .context("excess segment data")?;
+        writer.write_all(&chunk).await?;
+    }
+    ensure!(remaining == 0, "short segment");
+    writer.flush().await?;
+    Ok(())
+}
+
 struct Source {
     url: Url,
     headers: HeaderMap,
@@ -85,7 +146,7 @@ struct Source {
     nodes: Vec<Ipv4Addr>,
 }
 impl Source {
-    async fn read(&self, ip: Ipv4Addr, part: Span) -> Result<Vec<u8>> {
+    async fn read(&self, ip: Ipv4Addr, part: Span, disk: bool) -> Result<Part> {
         let mut headers = self.headers.clone();
         headers.insert(
             header::RANGE,
@@ -95,28 +156,31 @@ impl Source {
         for key in [header::IF_MODIFIED_SINCE, header::IF_NONE_MATCH] {
             headers.remove(key);
         }
-        let mut r = registry::request(ip, self.url.clone(), Method::GET, headers).await?;
+        let r = registry::request(ip, self.url.clone(), Method::GET, headers).await?;
         ensure!(
             r.status() == 206
                 && span(206, r.headers()) == Some(part)
                 && r.headers().get(header::ETAG) == Some(&self.etag),
             "inconsistent segment"
         );
-        let mut data = Vec::with_capacity(part.len() as usize);
-        while let Some(chunk) = r.chunk().await? {
-            ensure!(
-                data.len() + chunk.len() <= part.len() as usize,
-                "excess data"
-            );
-            data.extend_from_slice(&chunk);
+        #[cfg(target_os = "linux")]
+        if disk && let Ok(mut f) = anonymous().await {
+            use tokio::io::{AsyncSeekExt, BufWriter};
+            receive(r, BufWriter::with_capacity(128 * 1024, &mut f), part.len()).await?;
+            f.rewind().await?;
+            return Ok(Part::Disk(f));
         }
-        ensure!(data.len() == part.len() as usize, "short segment");
-        Ok(data)
+        let _ = disk;
+        let mut data = Vec::with_capacity(part.len() as usize);
+        receive(r, &mut data, part.len()).await?;
+        Ok(Part::Memory(data))
     }
-    async fn download(&self, index: usize, part: Span) -> Result<Vec<u8>> {
+    async fn download(&self, index: usize, part: Span) -> Result<Part> {
         for i in 0..self.nodes.len() {
             let ip = self.nodes[(index + i) % self.nodes.len()];
-            if let Ok(Ok(data)) = timeout(Duration::from_secs(20), self.read(ip, part)).await {
+            if let Ok(Ok(data)) =
+                timeout(Duration::from_secs(20), self.read(ip, part, i == 0)).await
+            {
                 return Ok(data);
             }
         }
@@ -164,7 +228,7 @@ pub async fn send(
             return None;
         }
         let step = range.step(width as u64);
-        let slots = (width - 1) as u32;
+        let slots = width.min(range.len().div_ceil(step) as usize - 1) as u32;
         let workers = WORKERS.try_acquire_many(slots).ok()?;
         let memory = BUFFER
             .try_acquire_many(slots * step.div_ceil(1024) as u32)
@@ -193,10 +257,11 @@ pub async fn send(
     let first_part = rest.take(step);
     let mut jobs = JoinSet::new();
     let mut queue = VecDeque::new();
+    let mut disk_parts = 0usize;
     let mut index = 1usize;
     let mut original = Some(r);
     loop {
-        while queue.len() < width - 1 && rest.len() > 0 {
+        while queue.len() < width - usize::from(original.is_some()) && rest.len() > 0 {
             let part = rest.take(step);
             let src = src.clone();
             let (tx, rx) = oneshot::channel();
@@ -221,16 +286,29 @@ pub async fn send(
         }
         let Some(rx) = queue.pop_front() else { break };
         let data = rx.await??;
-        write(socket, &data).await?;
+        if data.send(socket).await? {
+            disk_parts += 1;
+        }
         while jobs.try_join_next().is_some() {}
     }
-    eprintln!("segments host={host} bytes={size} count={index} width={width} step={step}");
+    eprintln!(
+        "segments host={host} bytes={size} count={index} width={width} step={step} disk_parts={disk_parts}"
+    );
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn anonymous_cache_has_no_directory_entry() {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(file) = anonymous().await else {
+            return;
+        };
+        assert_eq!(file.metadata().await.unwrap().nlink(), 0);
+    }
     #[test]
     fn adjacent_ranges() {
         for size in [4 * MIB, 10 * MIB + 3, 32 * MIB, 109547120] {

@@ -958,6 +958,7 @@ dependencies = [
  "hickory-proto",
  "httparse",
  "ipnet",
+ "libc",
  "reqwest",
  "ring",
  "serde",
