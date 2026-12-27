@@ -114,7 +114,38 @@ fn choose(
         .copied()
 }
 
+fn if_range_matches(request: &HeaderMap, response: &HeaderMap) -> bool {
+    let Some(value) = request.get("if-range") else {
+        return true;
+    };
+    let bytes = value.as_bytes();
+    if bytes.starts_with(b"W/") {
+        return false;
+    }
+    if bytes.starts_with(b"\"") {
+        return response.get("etag") == Some(value);
+    }
+    response.get("last-modified") == Some(value)
+}
+
 async fn fetch(raw: &[u8], ips: &[Ipv4Addr]) -> Result<(Response, Ipv4Addr, HeaderMap, bool)> {
+    let first = fetch_once(raw, ips, false).await?;
+    if !matches!(first.0.status().as_u16(), 206 | 416)
+        || if_range_matches(&first.2, first.0.headers())
+    {
+        return Ok(first);
+    }
+    drop(first);
+    let full = fetch_once(raw, ips, true).await?;
+    ensure!(full.0.status() != 206, "unexpected partial representation");
+    Ok(full)
+}
+
+async fn fetch_once(
+    raw: &[u8],
+    ips: &[Ipv4Addr],
+    full: bool,
+) -> Result<(Response, Ipv4Addr, HeaderMap, bool)> {
     let mut fields = [httparse::EMPTY_HEADER; 64];
     let mut req = httparse::Request::new(&mut fields);
     ensure!(req.parse(raw)?.is_complete(), "incomplete header");
@@ -154,6 +185,10 @@ async fn fetch(raw: &[u8], ips: &[Ipv4Addr]) -> Result<(Response, Ipv4Addr, Head
                 h.value.try_into()?,
             );
         }
+    }
+    if full {
+        headers.remove("range");
+        headers.remove("if-range");
     }
     let start = NEXT.fetch_add(1, Ordering::Relaxed) % ips.len();
     let service = health::service(host);
@@ -310,4 +345,18 @@ fn live_retry_selection() {
     assert_eq!(choose(&[a], &pool, &[a], &[a]), Some(b));
     assert_eq!(choose(&[a, c], &pool, &[b], &[a, b]), Some(c));
     assert_eq!(choose(&[a, c], &pool, &pool, &pool), None);
+}
+
+#[test]
+fn conditional_range_validators() {
+    let mut req = HeaderMap::new();
+    let mut res = HeaderMap::new();
+    res.insert("etag", "\"v1\"".parse().unwrap());
+    assert!(if_range_matches(&req, &res));
+    req.insert("if-range", "\"v1\"".parse().unwrap());
+    assert!(if_range_matches(&req, &res));
+    req.insert("if-range", "\"v2\"".parse().unwrap());
+    assert!(!if_range_matches(&req, &res));
+    req.insert("if-range", "W/\"v1\"".parse().unwrap());
+    assert!(!if_range_matches(&req, &res));
 }
