@@ -1,0 +1,135 @@
+use super::*;
+use reqwest::{Client, Method, Response, StatusCode, header::HeaderMap};
+use std::{net::Ipv4Addr, sync::atomic::{AtomicUsize, Ordering}};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+fn allowed(host: &str, path: &str) -> bool {
+    if !path.starts_with('/') || path.starts_with("//") || path.contains(['\\', '#']) {
+        return false;
+    }
+    match host {
+        "registry-1.docker.io" => path.starts_with("/v2/"),
+        "auth.docker.io" => path.split('?').next() == Some("/token"),
+        "production.cloudflare.docker.com" | "production.cloudfront.docker.com" => true,
+        _ => host.ends_with(".r2.cloudflarestorage.com")
+            && host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b)),
+    }
+}
+
+fn retry(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 500 | 502 | 503 | 504)
+}
+
+async fn request(ip: Ipv4Addr, url: Url, method: Method, headers: HeaderMap) -> Result<Response> {
+    let mut builder = Client::builder().no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .tls_built_in_root_certs(false)
+        .resolve(url.host_str().context("missing host")?, (ip,443).into());
+    for cert in reqwest::Certificate::from_pem_bundle(ROOTS.as_bytes())? {
+        builder = builder.add_root_certificate(cert);
+    }
+    Ok(builder.build()?.request(method, url).headers(headers).send().await?)
+}
+
+async fn fetch(raw: &[u8], ips: &[Ipv4Addr]) -> Result<Response> {
+    let mut fields = [httparse::EMPTY_HEADER; 64];
+    let mut req = httparse::Request::new(&mut fields);
+    ensure!(req.parse(raw)?.is_complete(), "incomplete header");
+    let method = match req.method {
+        Some("GET") => Method::GET,
+        Some("HEAD") => Method::HEAD,
+        _ => bail!("unsupported method"),
+    };
+    let host = req.headers.iter().find(|h| h.name.eq_ignore_ascii_case("host")).context("Host required")?;
+    let host = std::str::from_utf8(host.value)?;
+    let path = req.path.context("path required")?;
+    ensure!(allowed(host,path) && !ips.is_empty(), "invalid registry route");
+    let url = Url::parse(&format!("https://{host}{path}"))?;
+    ensure!(url.host_str()==Some(host) && allowed(host,url.path()), "invalid normalized path");
+    let mut headers = HeaderMap::new();
+    for h in req.headers.iter() {
+        let key = h.name.to_ascii_lowercase();
+        if matches!(key.as_str(),"accept"|"range"|"if-range"|"if-none-match"|"if-modified-since"|"user-agent")
+            || (key=="authorization" && host=="registry-1.docker.io" && h.value.starts_with(b"Bearer ")) {
+            headers.append(reqwest::header::HeaderName::from_bytes(key.as_bytes())?, h.value.try_into()?);
+        }
+    }
+    let start = NEXT.fetch_add(1,Ordering::Relaxed) % ips.len();
+    let mut pending = tokio::task::JoinSet::new();
+    let mut sent = 0;
+    let mut next = tokio::time::Instant::now();
+    let attempts = (ips.len()*3).min(9);
+    loop {
+        tokio::select! {
+            biased;
+            Some(result) = pending.join_next(), if !pending.is_empty() => {
+                let (ip, outcome) = result?;
+                match outcome {
+                    Ok(Ok(response)) if !retry(response.status()) => {
+                        eprintln!("registry {host} {ip} {} attempts={sent}", response.status());
+                        return Ok(response);
+                    }
+                    Ok(Ok(response)) => eprintln!("registry {host} {ip} {}", response.status()),
+                    _ => eprintln!("registry {host} {ip} connection failed or timed out"),
+                }
+                if pending.is_empty() {
+                    ensure!(sent < attempts, "all academic routes failed");
+                    next = tokio::time::Instant::now();
+                }
+            }
+            _ = tokio::time::sleep_until(next), if sent < attempts && pending.len() < 3 => {
+                let ip = ips[(start+sent)%ips.len()];
+                let future = request(ip,url.clone(),method.clone(),headers.clone());
+                pending.spawn(async move { (ip,timeout(Duration::from_secs(7),future).await) });
+                sent += 1;
+                next = tokio::time::Instant::now()+Duration::from_millis(1800);
+            }
+        }
+    }
+}
+
+pub async fn handle(mut socket: TcpStream, ips: std::sync::Arc<pool::Pool>) -> Result<()> {
+    let mut raw = Vec::with_capacity(4096);
+    timeout(Duration::from_secs(5),async {
+        while !raw.ends_with(b"\r\n\r\n") {
+            ensure!(raw.len()<32768 && socket.read_buf(&mut raw).await?>0,"invalid header");
+        }
+        Ok::<_,anyhow::Error>(())
+    }).await??;
+    let mut response = match fetch(&raw,&ips).await {
+        Ok(r) => r,
+        Err(_) => {
+            socket.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await?;
+            return Ok(());
+        }
+    };
+    let mut out = format!("HTTP/1.1 {}\r\nConnection: close\r\n",response.status()).into_bytes();
+    for (key,value) in response.headers() {
+        if matches!(key.as_str(),"content-type"|"content-length"|"content-range"|"accept-ranges"|"location"|"www-authenticate"|"docker-content-digest"|"docker-distribution-api-version"|"etag"|"last-modified"|"ratelimit-limit"|"ratelimit-remaining"|"retry-after") {
+            out.extend_from_slice(key.as_str().as_bytes());
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(value.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+    }
+    out.extend_from_slice(b"\r\n");
+    socket.write_all(&out).await?;
+    while let Some(chunk) = timeout(Duration::from_secs(120),response.chunk()).await?? {
+        socket.write_all(&chunk).await?;
+    }
+    Ok(())
+}
+
+#[test]
+fn registry_policy() {
+    assert!(allowed("registry-1.docker.io","/v2/library/mysql/manifests/latest"));
+    assert!(!allowed("registry-1.docker.io","/token"));
+    assert!(!allowed("auth.docker.io","//example.org/token"));
+    assert!(!allowed("example.org","/v2/"));
+    assert!(retry(StatusCode::INTERNAL_SERVER_ERROR));
+    for code in [200,206,307,401,404,429] {
+        assert!(!retry(StatusCode::from_u16(code).unwrap()));
+    }
+}

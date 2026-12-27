@@ -1,3 +1,4 @@
+mod registry;
 mod pool;
 mod proxy;
 use anyhow::{Context, Result, bail, ensure};

@@ -219,6 +219,26 @@ pub async fn serve(c: Config, ips: pool::Pool) -> Result<()> {
     let limit = Arc::new(Semaphore::new(c.max_connections));
     let pool = Arc::new(RwLock::new(Arc::new(ips)));
     let c = Arc::new(c);
+    if let Ok(addr) = std::env::var("SG_REGISTRY_LISTEN") {
+        let addr: SocketAddr = addr.parse()?;
+        ensure!(c.auth.is_none() && (addr.ip().is_loopback() || (c.container && addr.ip().is_unspecified())), "registry requires a private listener");
+        let registry = TcpListener::bind(addr).await?;
+        let (routes, slots) = (pool.clone(), limit.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = registry.accept().await else {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                };
+                let Ok(permit) = slots.clone().try_acquire_owned() else { continue };
+                let ips = routes.read().await.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = registry::handle(socket, ips).await;
+                });
+            }
+        });
+    }
     let (cfg, current) = (c.clone(), pool.clone());
     tokio::spawn(async move {
         loop {
