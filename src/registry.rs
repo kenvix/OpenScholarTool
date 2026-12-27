@@ -46,6 +46,13 @@ async fn request(ip: Ipv4Addr, url: Url, method: Method, headers: HeaderMap) -> 
         .await?)
 }
 
+fn initial_width(host: &str, path: &str, nodes: usize) -> usize {
+    let metadata = host == "auth.docker.io"
+        || (host == "registry-1.docker.io"
+            && !path.split('?').next().unwrap_or("").contains("/blobs/"));
+    nodes.min(if metadata { 2 } else { 1 })
+}
+
 async fn fetch(raw: &[u8], ips: &[Ipv4Addr]) -> Result<Response> {
     let mut fields = [httparse::EMPTY_HEADER; 64];
     let mut req = httparse::Request::new(&mut fields);
@@ -92,8 +99,17 @@ async fn fetch(raw: &[u8], ips: &[Ipv4Addr]) -> Result<Response> {
         Ipv4Addr,
         std::result::Result<Result<Response>, tokio::time::error::Elapsed>,
     )>::new();
-    let mut sent = 0;
-    let mut next = tokio::time::Instant::now();
+    let launch = |offset: usize| {
+        let ip = ips[(start + offset) % ips.len()];
+        let future = request(ip, url.clone(), method.clone(), headers.clone());
+        async move { (ip, timeout(Duration::from_secs(7), future).await) }
+    };
+    let mut sent = initial_width(host, path, ips.len());
+    for offset in 0..sent {
+        pending.spawn(launch(offset));
+    }
+    let delay = Duration::from_millis(if sent == 2 { 1100 } else { 1800 });
+    let mut next = tokio::time::Instant::now() + delay;
     let attempts = (ips.len() * 3).min(9);
     loop {
         tokio::select! {
@@ -102,7 +118,7 @@ async fn fetch(raw: &[u8], ips: &[Ipv4Addr]) -> Result<Response> {
                 let (ip, outcome) = result?;
                 match outcome {
                     Ok(Ok(response)) if !retry(response.status()) => {
-                        eprintln!("registry {host} {ip} {} attempts={sent}", response.status());
+                        eprintln!("registry {host} {ip} {} attempts={sent} initial={}", response.status(), initial_width(host, path, ips.len()));
                         return Ok(response);
                     }
                     Ok(Ok(response)) => eprintln!("registry {host} {ip} {}", response.status()),
@@ -113,12 +129,10 @@ async fn fetch(raw: &[u8], ips: &[Ipv4Addr]) -> Result<Response> {
                     next = tokio::time::Instant::now();
                 }
             }
-            _ = tokio::time::sleep_until(next), if sent < attempts && pending.len() < 3 => {
-                let ip = ips[(start+sent)%ips.len()];
-                let future = request(ip,url.clone(),method.clone(),headers.clone());
-                pending.spawn(async move { (ip,timeout(Duration::from_secs(7),future).await) });
+            _ = tokio::time::sleep_until(next), if sent < attempts && pending.len() < ips.len().min(3) => {
+                pending.spawn(launch(sent));
                 sent += 1;
-                next = tokio::time::Instant::now()+Duration::from_millis(1800);
+                next = tokio::time::Instant::now()+delay;
             }
         }
     }
@@ -192,4 +206,24 @@ fn registry_policy() {
     for code in [200, 206, 307, 401, 404, 429] {
         assert!(!retry(StatusCode::from_u16(code).unwrap()));
     }
+}
+
+#[test]
+fn parallel_metadata_and_staggered_layers() {
+    let registry = "registry-1.docker.io";
+    assert_eq!(initial_width(registry, "/v2/", 4), 2);
+    assert_eq!(
+        initial_width(registry, "/v2/library/mysql/manifests/latest", 3),
+        2
+    );
+    assert_eq!(initial_width("auth.docker.io", "/token", 4), 2);
+    assert_eq!(initial_width(registry, "/v2/", 1), 1);
+    assert_eq!(
+        initial_width(registry, "/v2/library/mysql/blobs/data", 4),
+        1
+    );
+    assert_eq!(
+        initial_width("production.cloudfront.docker.com", "/layer", 4),
+        1
+    );
 }
