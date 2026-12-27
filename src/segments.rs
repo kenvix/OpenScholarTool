@@ -11,8 +11,37 @@ use tokio::{
 };
 
 const MIB: u64 = 1 << 20;
-const MAX: u64 = 8 * MIB;
-static BUFFER: Semaphore = Semaphore::const_new(96 * 1024);
+const MAX: u64 = 16 * MIB;
+
+fn width(len: u64, limit: usize) -> usize {
+    (len.div_ceil(4 * MIB) as usize).max(2).min(limit)
+}
+
+fn setting(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|n| (1..=10).contains(n))
+        .unwrap_or(default)
+}
+
+fn node_limit(ip: Ipv4Addr) -> Arc<Semaphore> {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex, Weak};
+    static LIMITS: LazyLock<Mutex<HashMap<Ipv4Addr, Weak<Semaphore>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut limits = LIMITS.lock().unwrap();
+    if let Some(existing) = limits.get(&ip).and_then(Weak::upgrade) {
+        return existing;
+    }
+    limits.retain(|_, s| s.strong_count() > 0);
+    let slots = Arc::new(Semaphore::new(10));
+    limits.insert(ip, Arc::downgrade(&slots));
+    slots
+}
+
+static BUFFER: Semaphore = Semaphore::const_new(384 * 1024);
+static RAM: Semaphore = Semaphore::const_new(32 * 1024);
 static WORKERS: Semaphore = Semaphore::const_new(48);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,7 +108,7 @@ fn span(status: u16, h: &HeaderMap) -> Option<Span> {
 }
 
 enum Part {
-    Memory(Vec<u8>),
+    Memory(Vec<u8>, tokio::sync::SemaphorePermit<'static>),
     #[cfg(target_os = "linux")]
     Disk(tokio::fs::File),
 }
@@ -101,7 +130,7 @@ async fn anonymous() -> std::io::Result<tokio::fs::File> {
 impl Part {
     async fn send(self, socket: &mut TcpStream) -> Result<bool> {
         match self {
-            Self::Memory(data) => {
+            Self::Memory(data, _permit) => {
                 write(socket, &data).await?;
                 Ok(false)
             }
@@ -171,13 +200,16 @@ impl Source {
             return Ok(Part::Disk(f));
         }
         let _ = disk;
+        let budget = RAM.try_acquire_many(part.len().div_ceil(1024) as u32)?;
         let mut data = Vec::with_capacity(part.len() as usize);
         receive(r, &mut data, part.len()).await?;
-        Ok(Part::Memory(data))
+        Ok(Part::Memory(data, budget))
     }
     async fn download(&self, index: usize, part: Span) -> Result<Part> {
-        for i in 0..self.nodes.len() {
+        for i in 0..self.nodes.len().max(2) {
             let ip = self.nodes[(index + i) % self.nodes.len()];
+            let _permit =
+                timeout(Duration::from_secs(15), node_limit(ip).acquire_owned()).await??;
             if let Ok(Ok(data)) =
                 timeout(Duration::from_secs(20), self.read(ip, part, i == 0)).await
             {
@@ -223,7 +255,8 @@ pub async fn send(
         let mut nodes = health::routes(health::service(&host), ips, 0);
         nodes.retain(|ip| *ip != first);
         nodes.insert(0, first);
-        let width = nodes.len().min(4);
+        nodes.truncate(setting("SG_SEGMENT_NODES", 10));
+        let width = width(range.len(), setting("SG_SEGMENT_PARALLELISM", 10));
         if width < 2 {
             return None;
         }
@@ -254,6 +287,7 @@ pub async fn send(
         return Ok(());
     };
     let size = rest.len();
+    let node_count = src.nodes.len().min(width);
     let first_part = rest.take(step);
     let mut jobs = JoinSet::new();
     let mut queue = VecDeque::new();
@@ -292,7 +326,7 @@ pub async fn send(
         while jobs.try_join_next().is_some() {}
     }
     eprintln!(
-        "segments host={host} bytes={size} count={index} width={width} step={step} disk_parts={disk_parts}"
+        "segments host={host} bytes={size} count={index} width={width} step={step} disk_parts={disk_parts} nodes={node_count}"
     );
     Ok(())
 }
@@ -308,6 +342,14 @@ mod tests {
             return;
         };
         assert_eq!(file.metadata().await.unwrap().nlink(), 0);
+    }
+    #[test]
+    fn adaptive_width() {
+        assert_eq!(width(4 * MIB, 10), 2);
+        assert_eq!(width(10 * MIB, 10), 3);
+        assert_eq!(width(32 * MIB, 10), 8);
+        assert_eq!(width(96 * MIB, 10), 10);
+        assert_eq!(width(96 * MIB, 1), 1);
     }
     #[test]
     fn adjacent_ranges() {
