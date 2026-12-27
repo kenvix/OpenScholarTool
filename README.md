@@ -1,6 +1,6 @@
 # OpenScholarTool
 
-OpenScholarTool 是用 Rust 编写的本地 SOCKS5 和 HTTP CONNECT 代理，适合在已接入学术通道的网络中使用 Git、curl 和 Hugging Face CLI。默认使用 ScholarTool v2.0.0 的域名清单和地址分配规则，只转发清单内域名的 443 端口。无需管理员权限，不修改 hosts、系统证书库、全局 Git 配置或系统代理。
+OpenScholarTool 是用 Rust 编写的本地 SOCKS5 和 HTTP CONNECT 代理，适合在已接入学术通道的网络中使用 Git、curl 和 Hugging Face CLI。默认使用 ScholarTool v2.0.0 的域名清单，结合域名分配规则和节点健康状态选择上游，只转发清单内域名的 443 端口。无需管理员权限，不修改 hosts、系统证书库、全局 Git 配置或系统代理。
 
 [下载 Windows、Linux 或 macOS 版本](https://github.com/kenvix/OpenScholarTool/releases/latest) · [Docker Hub](https://hub.docker.com/r/kenvix/openscholartool) · [官方工具说明](https://scholartool.scholar.edu.cn/guide/download.html)
 
@@ -94,6 +94,12 @@ curl.exe -q --proxy http://127.0.0.1:7899 --cacert .\assets\roots.pem --ssl-revo
 Nginx 向此接口发送 GET 或 HEAD，保留目标站点的 Host 和路径。认证请求使用 `auth.docker.io/token`，镜像请求使用 `registry-1.docker.io/v2/`，镜像层下载使用 Docker Hub 返回的受支持 CDN 地址。官方镜像的仓库路径和令牌 scope 均须包含 `library/`。Nginx 负责将认证地址改写为本站地址并处理镜像层重定向。
 
 此接口使用独立的 Docker 域名白名单，只连接动态获取的学术节点。认证和镜像清单请求同时发往两个节点，若 1.1 秒后仍未收到有效响应，再向其他节点请求。镜像层下载先请求一个节点，等待 1.8 秒后再并行请求。遇到连接错误、超时或 HTTP 500、502、503、504 时重试。每个请求最多同时连接三个节点，最多尝试九次。收到有效响应后取消其余请求，开始传输正文后不再重试。普通 SOCKS5 和 CONNECT 连接不解析加密的 HTTP 内容。
+
+## SOCKS5 和 HTTP CONNECT 并行连接
+
+两种代理默认共用学术节点的健康状态。程序按近期失败次数和 TLS 检查延迟选择节点，条件相近时优先使用按域名分配的节点。候选节点充足时，程序同时尝试建立两条连接。若等待 250 毫秒仍未成功，可再并行尝试第三个节点。连接失败时，程序会重新读取健康状态并补充候选节点。日志中的 `protocol` 表示代理协议，`attempts` 表示发起的学术节点连接尝试次数。
+
+程序只将客户端数据交给首条成功建立的连接，并取消其余尝试。后台 TLS 检查反映节点对样例域名的可用性。隧道建立后，程序不会解密业务流量或自动重放请求。公网回退只在启用 `--fallback` 后生效，公网地址不参与并行连接。
 
 ## 节点健康检查
 
