@@ -42,6 +42,7 @@ fn node_limit(ip: Ipv4Addr) -> Arc<Semaphore> {
 
 static BUFFER: Semaphore = Semaphore::const_new(384 * 1024);
 static RAM: Semaphore = Semaphore::const_new(32 * 1024);
+static HEDGES: Semaphore = Semaphore::const_new(4);
 static WORKERS: Semaphore = Semaphore::const_new(48);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,6 +300,14 @@ impl Source {
         receive(r, &mut data, part.len()).await?;
         Ok(Part::Memory(data, budget))
     }
+    async fn hedge(&self, index: usize, part: Span) -> Result<Part> {
+        let _hedge = HEDGES.try_acquire()?;
+        let _slot = WORKERS.try_acquire()?;
+        let _budget = BUFFER.try_acquire_many(part.len().div_ceil(1024) as u32)?;
+        let ip = self.nodes[(index + 1) % self.nodes.len()];
+        let _node = node_limit(ip).try_acquire_owned()?;
+        self.read(ip, part, true).await
+    }
     async fn download(&self, index: usize, part: Span) -> Result<(Part, bool)> {
         for i in 0..self.nodes.len().max(2) {
             let ip = self.nodes[(index + i) % self.nodes.len()];
@@ -350,7 +359,12 @@ pub async fn send(
         nodes.retain(|ip| *ip != first);
         nodes.insert(0, first);
         nodes.truncate(setting("SG_SEGMENT_NODES", 10));
-        let width = width(range.len(), setting("SG_SEGMENT_PARALLELISM", 10));
+        let limit = setting("SG_SEGMENT_PARALLELISM", 10);
+        let width = if r.status() == 206 && range.len() <= range.total / 4 {
+            width(range.len(), limit.min(2))
+        } else {
+            width(range.len(), limit)
+        };
         if width < 2 {
             return None;
         }
@@ -410,7 +424,7 @@ pub async fn send(
                 let download = src.download(id, part).await;
                 let _ = tx.send((download, begin.elapsed()));
             });
-            queue.push_back((part, rx));
+            queue.push_back((part, id, rx));
             index += 1;
         }
         if let Some(mut initial) = original.take() {
@@ -429,14 +443,35 @@ pub async fn send(
             }
             continue;
         }
-        let Some((part, rx)) = queue.pop_front() else {
+        let Some((part, id, mut rx)) = queue.pop_front() else {
             break;
         };
-        let Ok(Ok((Ok((data, retried)), fetch))) = timeout(Duration::from_secs(12), rx).await
+        // Only hedge a part blocking ordered delivery, keeping speculative work bounded.
+        let wait = async {
+            let begin = std::time::Instant::now();
+            let delay = Duration::from_millis(900 + part.len() / 16384);
+            tokio::select! {
+                biased;
+                result=&mut rx=>result,
+                _=tokio::time::sleep(delay)=>{
+                    tokio::select! {
+                        biased;
+                        result=&mut rx=>result,
+                        backup=src.hedge(id,part)=>match backup{
+                            Ok(data)=>Ok((Ok((data,true)),begin.elapsed())),
+                            Err(_)=>rx.await,
+                        }
+                    }
+                }
+            }
+        };
+        let Ok(Ok((Ok((data, retried)), fetch))) = timeout(Duration::from_secs(10), wait).await
         else {
             jobs.abort_all();
             drop(queue);
-            goal.store(window.saturating_sub(2).max(2), Relaxed);
+            if width >= goal.load(Relaxed) {
+                goal.store(window.saturating_sub(2).max(2), Relaxed);
+            }
             return src
                 .resume(
                     socket,
@@ -466,7 +501,7 @@ pub async fn send(
             }
         }
         let next = tune(window, width, retried, fetch, begin.elapsed());
-        if next < window || width >= goal.load(Relaxed) {
+        if width >= goal.load(Relaxed) {
             goal.store(
                 if next < window {
                     next
