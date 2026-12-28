@@ -160,6 +160,40 @@ Docker 的 `/v2/` 在本机返回 200。服务按仓库申请短期匿名只读�
 
 分段响应必须匹配预期的 ETag、Content-Range 和长度。分段失败后，程序尝试从已交付的位置恢复单流传输。若版本已经改变，或所有上游都无法提供剩余内容，程序会结束传输，以免拼接不同版本的文件。
 
+### 使用 Unix socket
+
+将同一个专用目录挂载到两个容器的 `/run/ost`。目录由 OpenScholarTool 用户（容器内 UID 65532）持有，权限设为 `0750`。Nginx 可只读挂载该目录，工作进程需有权访问权限为 `0660` 的套接字。
+
+```yaml
+services:
+  gateway:
+    volumes:
+      - ./run:/run/ost
+    environment:
+      SG_REGISTRY_LISTEN: unix:/run/ost/mirror.sock
+      SG_SOCKS_SOCKET: /run/ost/socks5.sock
+      SG_HTTP_SOCKET: /run/ost/connect.sock
+      SG_STRIP_CLIENT_CREDENTIALS: "true"
+```
+
+镜像入口无需映射 19082 端口。SOCKS5 和 HTTP CONNECT 仍保留现有 TCP 监听。镜像反代可在原来的 location 中使用以下配置，保留原有目标主机和访问控制规则。
+
+```nginx
+proxy_pass http://unix:/run/ost/mirror.sock:$request_uri;
+```
+
+安装了 `socks_pass` 扩展的 Nginx 也可以直接通过 SOCKS5 访问清单内的 HTTPS 站点。此时由 Nginx 与目标站点协商 TLS，镜像入口的凭据过滤和分段调度不参与处理。
+
+```nginx
+location / {
+    proxy_pass https://github.com;
+    proxy_ssl_server_name on;
+    proxy_ssl_verify on;
+    proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+    socks_pass socks5://unix:/run/ost/socks5.sock;
+}
+```
+
 ## 节点选择与故障排查
 
 SOCKS5 和 HTTP CONNECT 建立隧道时，通常同时尝试两个候选节点，等待 250 毫秒后仍未成功可追加第三个。程序仅向最先成功的连接发送客户端数据。隧道建立后由客户端校验 TLS，代理不会解密流量或重放请求。服务端分段下载只适用于上面的只读镜像接口。
