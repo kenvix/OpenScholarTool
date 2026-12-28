@@ -65,7 +65,7 @@ OpenScholarTool 是一个用 Rust 编写的学术通道代理。它在本机提�
 
 ## 使用 Docker Compose
 
-在解压目录运行以下命令，或单独下载 [compose.yaml](https://github.com/kenvix/OpenScholarTool/blob/main/compose.yaml) 和 [.env.example](https://github.com/kenvix/OpenScholarTool/blob/main/.env.example)。如需固定版本，在 `.env` 中填写 `OST_IMAGE=kenvix/openscholartool:0.3.2`。
+在解压目录运行以下命令，或单独下载 [compose.yaml](https://github.com/kenvix/OpenScholarTool/blob/main/compose.yaml) 和 [.env.example](https://github.com/kenvix/OpenScholarTool/blob/main/.env.example)。如需固定版本，在 `.env` 中填写 `OST_IMAGE=kenvix/openscholartool:0.3.3`。
 
 ```powershell
 docker compose pull
@@ -173,10 +173,11 @@ services:
       SG_REGISTRY_LISTEN: unix:/run/ost/mirror.sock
       SG_SOCKS_SOCKET: /run/ost/socks5.sock
       SG_HTTP_SOCKET: /run/ost/connect.sock
+      SG_DISABLE_TCP: "true"
       SG_STRIP_CLIENT_CREDENTIALS: "true"
 ```
 
-镜像入口无需映射 19082 端口。SOCKS5 和 HTTP CONNECT 仍保留现有 TCP 监听。镜像反代可在原来的 location 中使用以下配置，保留原有目标主机和访问控制规则。
+设置 `SG_DISABLE_TCP=true` 后，服务仅监听 Unix socket，请移除 Compose 中的端口映射。至少需要配置一个套接字。默认情况下，SOCKS5 和 HTTP CONNECT 仍保留 TCP 监听。镜像反代可在原来的 location 中使用以下配置，保留原有目标主机和访问控制规则。
 
 ```nginx
 proxy_pass http://unix:/run/ost/mirror.sock:$request_uri;

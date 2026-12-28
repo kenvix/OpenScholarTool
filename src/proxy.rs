@@ -273,8 +273,17 @@ macro_rules! start_listener {
 }
 
 pub async fn serve(c: Config, ips: pool::Pool) -> Result<()> {
-    let http = TcpListener::bind(c.listen_http).await?;
-    let socks = TcpListener::bind(c.listen_socks).await?;
+    let disable_tcp = std::env::var_os("SG_DISABLE_TCP")
+        .map(|v| v.to_str().context("invalid SG_DISABLE_TCP")?.parse::<bool>()
+            .context("SG_DISABLE_TCP must be true or false"))
+        .transpose()?.unwrap_or(false);
+    let tcp = if disable_tcp {
+        ensure!(["SG_HTTP_SOCKET", "SG_SOCKS_SOCKET", "SG_REGISTRY_LISTEN"]
+            .iter().any(|key| std::env::var_os(key).is_some()), "configure at least one Unix socket");
+        None
+    } else {
+        Some((TcpListener::bind(c.listen_http).await?, TcpListener::bind(c.listen_socks).await?))
+    };
     let limit = Arc::new(Semaphore::new(c.max_connections));
     let pool = Arc::new(RwLock::new(Arc::new(ips)));
     let c = Arc::new(c);
@@ -285,6 +294,7 @@ pub async fn serve(c: Config, ips: pool::Pool) -> Result<()> {
         if kind.is_none() {
             ensure!(c.auth.is_none(), "registry requires a private listener");
             if !addr.starts_with("unix:") {
+                ensure!(!disable_tcp, "SG_DISABLE_TCP requires a unix: registry address");
                 let addr: SocketAddr = addr.parse()?;
                 ensure!(addr.ip().is_loopback() || (c.container && addr.ip().is_unspecified()), "registry requires a private listener");
                 start_listener!(TcpListener::bind(addr).await?, kind, c, pool, limit);
@@ -315,6 +325,11 @@ pub async fn serve(c: Config, ips: pool::Pool) -> Result<()> {
             }
         }
     });
+    let Some((http, socks)) = tcp else {
+        eprintln!("Listening on Unix sockets only");
+        tokio::signal::ctrl_c().await?;
+        return Ok(());
+    };
     eprintln!("HTTP CONNECT {} SOCKS5 {}", c.listen_http, c.listen_socks);
     let stop = tokio::signal::ctrl_c();
     tokio::pin!(stop);

@@ -1,3 +1,11 @@
+## OpenScholarTool v0.3.3
+
+- HTTP CONNECT、SOCKS5 和镜像反代均可通过 Unix socket 连接。
+- 设置 `SG_DISABLE_TCP=true` 即可关闭所有 TCP 监听，默认保留 TCP 兼容性。
+- [Nginx 配置示例](https://github.com/kenvix/OpenScholarTool/blob/v0.3.3/README.md#使用-unix-socket)涵盖镜像反代和 `socks_pass`。
+
+Docker 镜像为 `kenvix/openscholartool:0.3.3`。
+
 ## OpenScholarTool v0.3.2
 
 - Hugging Face 带有 `download=true` 或 `download=1` 的文件页自动使用下载路径，保留 Xet 签名链接与断点续传。
