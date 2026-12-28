@@ -131,7 +131,7 @@ async fn anonymous() -> std::io::Result<tokio::fs::File> {
 impl Part {
     async fn send(
         self,
-        socket: &mut TcpStream,
+        socket: &mut (impl tokio::io::AsyncWrite + Unpin + Send),
         cursor: &mut u64,
         end: u64,
     ) -> Result<Option<bool>> {
@@ -174,7 +174,7 @@ static GOALS: [std::sync::atomic::AtomicUsize; 8] =
     [const { std::sync::atomic::AtomicUsize::new(10) }; 8];
 
 async fn stream_part(
-    socket: &mut TcpStream,
+    socket: &mut (impl tokio::io::AsyncWrite + Unpin + Send),
     r: &mut Response,
     skip: u64,
     cursor: &mut u64,
@@ -241,7 +241,7 @@ struct Source {
     nodes: Vec<Ipv4Addr>,
 }
 impl Source {
-    async fn resume(&self, socket: &mut TcpStream, mut want: Span) -> Result<()> {
+    async fn resume(&self, socket: &mut (impl tokio::io::AsyncWrite + Unpin + Send), mut want: Span) -> Result<()> {
         self.group.feedback(true);
         let _slot = self.group.acquire().await;
         eprintln!("segments resume start={} end={}", want.start, want.end);
@@ -328,13 +328,13 @@ impl Source {
     }
 }
 
-async fn write(socket: &mut TcpStream, b: &[u8]) -> Result<()> {
+async fn write(socket: &mut (impl tokio::io::AsyncWrite + Unpin + Send), b: &[u8]) -> Result<()> {
     timeout(Duration::from_secs(60), socket.write_all(b)).await??;
     Ok(())
 }
 
 pub async fn send(
-    socket: &mut TcpStream,
+    socket: &mut (impl tokio::io::AsyncWrite + Unpin + Send),
     mut r: Response,
     ips: &[Ipv4Addr],
     first: Ipv4Addr,

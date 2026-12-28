@@ -7,16 +7,24 @@ use tokio::{
     net::TcpListener,
     sync::{RwLock, Semaphore},
 };
-type Reader = BufReader<TcpStream>;
+trait Client: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {
+    fn tcp(&mut self) -> Option<&mut TcpStream> { None }
+}
+impl Client for TcpStream {
+    fn tcp(&mut self) -> Option<&mut TcpStream> { Some(self) }
+}
+#[cfg(unix)]
+impl Client for tokio::net::UnixStream {}
+
 type Shared = Arc<RwLock<Arc<pool::Pool>>>;
-async fn field(r: &mut Reader) -> Result<Vec<u8>> {
+async fn field(r: &mut BufReader<impl Client>) -> Result<Vec<u8>> {
     let n = r.read_u8().await?;
     ensure!(n > 0, "empty field");
     let mut v = vec![0; n as usize];
     r.read_exact(&mut v).await?;
     Ok(v)
 }
-async fn socks(r: &mut Reader, c: &Config) -> Result<(String, u16)> {
+async fn socks(r: &mut BufReader<impl Client>, c: &Config) -> Result<(String, u16)> {
     ensure!(r.read_u8().await? == 5, "expected SOCKS5");
     let methods = field(r).await?;
     let method = if c.auth.is_some() { 2 } else { 0 };
@@ -46,7 +54,7 @@ async fn socks(r: &mut Reader, c: &Config) -> Result<(String, u16)> {
     };
     Ok((host,r.read_u16().await?))
 }
-async fn http(r: &mut Reader, c: &Config) -> Result<(String, u16)> {
+async fn http(r: &mut BufReader<impl Client>, c: &Config) -> Result<(String, u16)> {
     let mut bytes = Vec::with_capacity(1024);
     loop {
         let n = (&mut *r)
@@ -94,7 +102,7 @@ async fn http(r: &mut Reader, c: &Config) -> Result<(String, u16)> {
         .context("port required")?;
     Ok((host.into(), port.parse()?))
 }
-async fn reply(r: &mut Reader, socks: bool, code: u16) -> Result<()> {
+async fn reply(r: &mut BufReader<impl Client>, socks: bool, code: u16) -> Result<()> {
     if socks {
         r.write_all(&[5, code as u8, 0, 1, 0, 0, 0, 0, 0, 0])
             .await?
@@ -118,13 +126,15 @@ async fn reply(r: &mut Reader, socks: bool, code: u16) -> Result<()> {
     }
     Ok(())
 }
-async fn relay(client: Reader, mut up: TcpStream) -> Result<(u64, u64)> {
+async fn relay(client: BufReader<impl Client>, mut up: TcpStream) -> Result<(u64, u64)> {
     let initial = client.buffer().len() as u64;
     up.write_all(client.buffer()).await?;
     let mut client = client.into_inner();
     #[cfg(target_os = "linux")]
-    let (sent, received) = tokio_splice::zero_copy_bidirectional(&mut client, &mut up).await?;
-    #[cfg(not(target_os = "linux"))]
+    if let Some(tcp) = client.tcp() {
+        let (sent, received) = tokio_splice::zero_copy_bidirectional(tcp, &mut up).await?;
+        return Ok((sent + initial, received));
+    }
     let (sent, received) =
         tokio::io::copy_bidirectional_with_sizes(&mut client, &mut up, 65536, 65536).await?;
     Ok((sent + initial, received))
@@ -151,8 +161,8 @@ async fn direct(host:&str,c:&Config)->Result<TcpStream>{
     ensure!(!addrs.is_empty(),"no public address");
     Ok(TcpStream::connect(addrs.as_slice()).await?)
 }
-async fn handle(stream: TcpStream, is_socks: bool, c: &Config, pool: &Shared) -> Result<()> {
-    stream.set_nodelay(true)?;
+async fn handle(mut stream: impl Client, is_socks: bool, c: &Config, pool: &Shared) -> Result<()> {
+    if let Some(tcp) = stream.tcp() { tcp.set_nodelay(true)?; }
     let mut r = BufReader::new(stream);
     if !is_socks
         && timeout(Duration::from_secs(10), r.fill_buf())
@@ -204,6 +214,64 @@ async fn handle(stream: TcpStream, is_socks: bool, c: &Config, pool: &Shared) ->
     eprintln!("{host} {ip} sent={out} received={input} protocol={protocol} attempts={attempts}");
     Ok(())
 }
+#[cfg(unix)]
+mod local {
+    use super::*;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    pub struct Listener { inner: tokio::net::UnixListener, _lock: fs::File }
+    impl Listener {
+        pub async fn accept(&self) -> std::io::Result<(tokio::net::UnixStream, tokio::net::unix::SocketAddr)> {
+            self.inner.accept().await
+        }
+    }
+    pub fn bind(path: &Path) -> Result<Listener> {
+        ensure!(path.is_absolute(), "socket path must be absolute");
+        let dir = path.parent().context("missing socket directory")?;
+        ensure!(dir.metadata()?.permissions().mode() & 0o022 == 0, "socket directory must be private");
+        let mut lock_path = path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let lock = fs::File::options().create(true).append(true).open(lock_path)?;
+        lock.try_lock().context("socket already locked")?;
+        if let Ok(meta) = path.symlink_metadata() {
+            ensure!(meta.file_type().is_socket(), "socket path occupied");
+            let err = std::os::unix::net::UnixStream::connect(path).err();
+            ensure!(err.is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused), "socket in use");
+            fs::remove_file(path)?;
+        }
+        let listener = tokio::net::UnixListener::bind(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o660))?;
+        Ok(Listener { inner: listener, _lock: lock })
+    }
+}
+
+macro_rules! start_listener {
+    ($bind:expr, $kind:expr, $cfg:expr, $pool:expr, $limit:expr) => {{
+        let listener = $bind;
+        let kind = $kind;
+        let strip = kind.is_none() && anonymous::enabled()?;
+        let (routes, slots, config) = ($pool.clone(), $limit.clone(), $cfg.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                };
+                let Ok(permit) = slots.clone().try_acquire_owned() else { continue };
+                let (routes, config) = (routes.clone(), config.clone());
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Some(socks) = kind {
+                        let _ = handle(socket, socks, &config, &routes).await;
+                    } else {
+                        let ips = routes.read().await.clone();
+                        let _ = registry::handle(socket, ips, strip).await;
+                    }
+                });
+            }
+        });
+    }};
+}
+
 pub async fn serve(c: Config, ips: pool::Pool) -> Result<()> {
     let http = TcpListener::bind(c.listen_http).await?;
     let socks = TcpListener::bind(c.listen_socks).await?;
@@ -211,26 +279,26 @@ pub async fn serve(c: Config, ips: pool::Pool) -> Result<()> {
     let pool = Arc::new(RwLock::new(Arc::new(ips)));
     let c = Arc::new(c);
     tokio::spawn(health::monitor(pool.clone(), c.sample_hosts[0].clone(), std::env::var_os("SG_REGISTRY_LISTEN").is_some()));
-    if let Ok(addr) = std::env::var("SG_REGISTRY_LISTEN") {
-        let addr: SocketAddr = addr.parse()?;
-        ensure!(c.auth.is_none() && (addr.ip().is_loopback() || (c.container && addr.ip().is_unspecified())), "registry requires a private listener");
-        let strip=anonymous::enabled()?;
-        let registry = TcpListener::bind(addr).await?;
-        let (routes, slots) = (pool.clone(), limit.clone());
-        tokio::spawn(async move {
-            loop {
-                let Ok((socket, _)) = registry.accept().await else {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
-                };
-                let Ok(permit) = slots.clone().try_acquire_owned() else { continue };
-                let ips = routes.read().await.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let _ = registry::handle(socket, ips,strip).await;
-                });
+    for (name, kind) in [("SG_HTTP_SOCKET", Some(false)), ("SG_SOCKS_SOCKET", Some(true)), ("SG_REGISTRY_LISTEN", None)] {
+        let Some(value) = std::env::var_os(name) else { continue };
+        let addr = value.to_str().context("invalid listener address")?;
+        if kind.is_none() {
+            ensure!(c.auth.is_none(), "registry requires a private listener");
+            if !addr.starts_with("unix:") {
+                let addr: SocketAddr = addr.parse()?;
+                ensure!(addr.ip().is_loopback() || (c.container && addr.ip().is_unspecified()), "registry requires a private listener");
+                start_listener!(TcpListener::bind(addr).await?, kind, c, pool, limit);
+                continue;
             }
-        });
+        }
+        #[cfg(unix)]
+        {
+            let path = addr.strip_prefix("unix:").unwrap_or(addr);
+            let listener = local::bind(Path::new(path))?;
+            start_listener!(listener, kind, c, pool, limit);
+        }
+        #[cfg(not(unix))]
+        bail!("Unix sockets unavailable on this platform");
     }
     let (cfg, current) = (c.clone(), pool.clone());
     tokio::spawn(async move {

@@ -370,7 +370,7 @@ async fn fetch_once(
 }
 
 pub async fn handle(
-    mut socket: TcpStream,
+    mut socket: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
     ips: std::sync::Arc<pool::Pool>,
     strip: bool,
 ) -> Result<()> {
